@@ -70,10 +70,11 @@ uas-send music.wav Headset --code Headset=K7QF-0112-3456-789A --microphone Heads
 - Wi-Fi 6 is switched off, because access points then delay the packets.
 - There is no microphone. A sender that asks for one is rejected.
 
-Tested on the ESP32-C5, and without an amplifier or converter on the ESP32, ESP32-C3 and ESP32-S3. With encrypted
-stereo about 80 % of the processor of the C5 stays idle. In one home network, with the sender on a network cable, a delay
-of 40 ms had no gaps in 55 s on 5 GHz. On 2.4 GHz it had 16 gaps in 48 s, and 60 ms had none in 30 s. With six receivers
-and 100 ms, two on 5 GHz had no gaps in 60 s and four on 2.4 GHz had 0, 0, 3 and 7.
+Tested on the ESP32-C5, ESP32, ESP32-C3 and ESP32-S3, so far without an amplifier or converter: the gaps come from the
+reports of the receivers, and nobody has listened to the output yet. With encrypted stereo about 80 % of the processor of
+the C5 stays idle. In one home network, with the sender on a network cable, a delay of 40 ms had no gaps in 55 s on
+5 GHz. On 2.4 GHz it had 16 gaps in 48 s, and 60 ms had none in 30 s. With six receivers and 100 ms, two on 5 GHz had no
+gaps in 60 s and four on 2.4 GHz had 0, 0, 3 and 7.
 
 ## Code
 
