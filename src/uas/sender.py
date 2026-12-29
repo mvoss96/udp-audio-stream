@@ -30,7 +30,7 @@ from .packets import (
     parse,
     parse_foreign,
 )
-from .schedule import AdaptiveDelay, follow
+from .schedule import LONGEST_DELAY_US, AdaptiveDelay, follow
 from .security import derive_keys, read_code, seal, unseal
 
 OPEN_PAUSE_US = 100_000
@@ -107,6 +107,7 @@ class Connection:
         self._is_clock_new = False
         self._start: int | None = None
         self._latest_arrival: int | None = None
+        self.output_lead_us = 0
         self.state = ConnectionState.OPENING
         self.reason = ""
         self.status: Status | None = None
@@ -154,7 +155,7 @@ class Connection:
                 self._end("the receiver does not support the format")
             case Close() as message if self.state is ConnectionState.STREAMING and message.session == self._session:
                 if message.reason == CloseReason.TAKEN_OVER and unseal(self._receiver_key, message):
-                    self._end("another sender took over")
+                    self._end("the receiver was stopped or taken over")
             case Status() as message if self.state is ConnectionState.STREAMING and message.session == self._session:
                 self._on_status(message, now)
             case Mic() as message if self.state is ConnectionState.STREAMING and message.session == self._session:
@@ -217,6 +218,7 @@ class Connection:
         self._session = message.session
         self._clock_epoch = message.clock_epoch
         self._clock_id = message.clock_id
+        self.output_lead_us = message.output_lead_ms * 1000
         self.state = ConnectionState.STREAMING
 
     def _on_status(self, message: Status, now: int) -> None:
@@ -251,12 +253,14 @@ class Sender:
     """Numbers the frames of one sound and decides when each of them is played.
 
     delay_us is the time between the arrival of the fastest packets and their playback. None adapts it to the network.
+    It is never shorter than the outputs of the receivers allow.
     """
 
     def __init__(self, inputs: int = 2, delay_us: int | None = 40_000):
         self._inputs = inputs
         self._adaptive_delay = AdaptiveDelay() if delay_us is None else None
         self._delay_us = delay_us
+        self._output_lead_us = 0
         self.connections: list[Connection] = []
         self._frame = 0
         self._bases: dict[object, float] = {}
@@ -264,7 +268,11 @@ class Sender:
     @property
     def delay_us(self) -> int:
         """The delay in use, the same for all receivers."""
-        return self._delay_us if self._adaptive_delay is None else round(self._adaptive_delay.value)
+        if self._adaptive_delay is None:
+            delay = max(self._delay_us, self._output_lead_us + AdaptiveDelay.SHORTEST_US)
+        else:
+            delay = self._output_lead_us + round(self._adaptive_delay.value)
+        return min(delay, LONGEST_DELAY_US)
 
     def connect(
         self,
@@ -292,6 +300,8 @@ class Sender:
     def write(self, samples: np.ndarray, now: int) -> None:
         """Send the next 240 frames, one column per source channel. Call it as soon as the frames exist."""
         streaming = [c for c in self.connections if c.state is ConnectionState.STREAMING]
+        # Kept when that receiver leaves, because a change makes the others jump
+        self._output_lead_us = max([self._output_lead_us, *(c.output_lead_us for c in streaming)])
         self._update_schedule(streaming)
         self._update_delay(streaming, now)
         samples = samples.astype(np.float32)
@@ -324,5 +334,5 @@ class Sender:
             arrival = connection.take_latest_arrival()
             base = self._bases.get(connection.clock_group)
             if arrival is not None and base is not None:
-                self._adaptive_delay.add(arrival - base, now)
+                self._adaptive_delay.add(arrival - base - self._output_lead_us, now)
         self._adaptive_delay.move()

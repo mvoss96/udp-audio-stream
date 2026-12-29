@@ -18,7 +18,6 @@ namespace esphome::udp_audio_stream {
 static const char *const TAG = "udp_audio_stream";
 
 static constexpr uint16_t PORT = 6990;
-static constexpr int OUTPUT_BLOCKS = 3;  // 7.5 ms
 static constexpr int64_t CLOCK_READING_US = 50000;
 static constexpr int64_t CLOCK_JUMP_US = 1000;
 static constexpr uint32_t READINGS_PER_ACCESS_POINT_CHECK = 10;
@@ -31,7 +30,14 @@ void UdpAudioStream::setup() {
     to.sin_port = address.port;
     sendto(this->socket_, data, size, 0, reinterpret_cast<sockaddr *>(&to), sizeof(to));
   };
-  this->receiver_ = std::make_unique<Receiver>(send, this->outputs_, this->max_volume_, this->code_);
+  // Holds 31 KB of sound, in PSRAM if there is any
+  auto *memory = RAMAllocator<Receiver>().allocate(1);
+  if (memory == nullptr) {
+    this->mark_failed();
+    return;
+  }
+  this->receiver_ = new (memory)
+      Receiver(send, this->outputs_, this->max_volume_, this->code_, this->output_->get_lead_ms());
   this->mutex_ = xSemaphoreCreateMutex();
 
   sockaddr_in own{};
@@ -39,7 +45,7 @@ void UdpAudioStream::setup() {
   own.sin_port = htons(PORT);
   this->socket_ = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
   if (this->socket_ < 0 || bind(this->socket_, reinterpret_cast<sockaddr *>(&own), sizeof(own)) != 0 ||
-      !this->start_output_()) {
+      !this->output_->start_output()) {
     this->mark_failed();
     return;
   }
@@ -58,7 +64,6 @@ void UdpAudioStream::setup() {
 #endif
 
   this->announce_();
-  xTaskCreate([](void *self) { static_cast<UdpAudioStream *>(self)->play_(); }, "uas_play", 4096, this, 19, nullptr);
   xTaskCreate([](void *self) { static_cast<UdpAudioStream *>(self)->receive_(); }, "uas_receive", 8192, this, 17,
               nullptr);
 }
@@ -86,60 +91,17 @@ void UdpAudioStream::announce_() {
     ESP_LOGW(TAG, "mDNS failed: %s", esp_err_to_name(error));
 }
 
-bool UdpAudioStream::start_output_() {
-  i2s_chan_config_t channel_config = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_AUTO, I2S_ROLE_MASTER);
-  channel_config.dma_desc_num = OUTPUT_BLOCKS;
-  channel_config.dma_frame_num = BLOCK_FRAMES;
-  channel_config.auto_clear = true;
-  i2s_std_config_t config = {
-      .clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(SAMPLE_RATE),
-      .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO),
-      .gpio_cfg = {.mclk = I2S_GPIO_UNUSED,
-                   .bclk = static_cast<gpio_num_t>(this->bclk_pin_),
-                   .ws = static_cast<gpio_num_t>(this->lrclk_pin_),
-                   .dout = static_cast<gpio_num_t>(this->dout_pin_),
-                   .din = I2S_GPIO_UNUSED},
-  };
-  const i2s_event_callbacks_t callbacks = {.on_sent = on_sent_};
-  return i2s_new_channel(&channel_config, &this->channel_, nullptr) == ESP_OK &&
-         i2s_channel_init_std_mode(this->channel_, &config) == ESP_OK &&
-         i2s_channel_register_event_callback(this->channel_, &callbacks, this) == ESP_OK &&
-         i2s_channel_enable(this->channel_) == ESP_OK;
+void UdpAudioStream::render(int64_t play_time, int16_t *block) {
+  xSemaphoreTake(this->mutex_, portMAX_DELAY);
+  this->receiver_->render(play_time + this->clock_offset_, esp_timer_get_time() + this->clock_offset_, block);
+  xSemaphoreGive(this->mutex_);
 }
 
-/// Called when a block has left the output.
-bool IRAM_ATTR UdpAudioStream::on_sent_(i2s_chan_handle_t, i2s_event_data_t *, void *context) {
-  auto *self = static_cast<UdpAudioStream *>(context);
-  portENTER_CRITICAL_ISR(&self->sent_lock_);
-  self->sent_at_ = esp_timer_get_time();
-  self->sent_blocks_++;
-  portEXIT_CRITICAL_ISR(&self->sent_lock_);
-  return false;
-}
-
-void UdpAudioStream::play_() {
-  int16_t block[BLOCK_FRAMES * 2];
-  int64_t written = 0;  // blocks
-  while (true) {
-    portENTER_CRITICAL(&this->sent_lock_);
-    const int64_t sent_at = this->sent_at_, sent = this->sent_blocks_;
-    portEXIT_CRITICAL(&this->sent_lock_);
-    // The block with the number `sent` is leaving now, so the next one written comes after it
-    written = std::max(written, sent + 1);
-    const int64_t play_time = sent_at + (written - sent) * BLOCK_US;
-
-    xSemaphoreTake(this->mutex_, portMAX_DELAY);
-    this->receiver_->render(play_time + this->clock_offset_, esp_timer_get_time() + this->clock_offset_, block);
-    xSemaphoreGive(this->mutex_);
-    if (this->outputs_ == 1) {
-      for (int i = BLOCK_FRAMES - 1; i >= 0; i--)
-        block[i * 2] = block[i * 2 + 1] = block[i];
-    }
-
-    size_t size;
-    i2s_channel_write(this->channel_, block, sizeof(block), &size, portMAX_DELAY);
-    written++;
-  }
+void UdpAudioStream::stop_session() {
+  xSemaphoreTake(this->mutex_, portMAX_DELAY);
+  this->receiver_->stop(esp_timer_get_time() + this->clock_offset_);
+  this->is_open_ = false;
+  xSemaphoreGive(this->mutex_);
 }
 
 void UdpAudioStream::receive_() {
@@ -161,7 +123,11 @@ void UdpAudioStream::receive_() {
     if (size > 0)
       this->receiver_->receive(packet, size, {from.sin_addr.s_addr, from.sin_port}, now + this->clock_offset_);
     this->receiver_->tick(now + this->clock_offset_);
+    const bool is_open = this->receiver_->is_open();
+    const bool has_changed = this->is_open_.exchange(is_open) != is_open;
     xSemaphoreGive(this->mutex_);
+    if (has_changed)
+      this->output_->on_session_changed();
   }
 }
 

@@ -48,7 +48,7 @@ struct AcceptMessage {
   uint8_t clock_id[CLOCK_ID_SIZE];
   uint8_t outputs;
   uint8_t needs_code;
-  uint8_t padding[2]{};
+  uint16_t output_lead_ms;
   uint8_t tag[TAG_SIZE]{};
 };
 

@@ -105,6 +105,23 @@ def test_new_sender_takes_over_with_its_first_audio():
     assert (status.session, status.packets_received, to) == (second, 1, B)
 
 
+def test_stop_at_the_receiver_tells_the_sender():
+    bench = Bench()
+    bench.receiver.stop(0)
+    session = bench.start()
+    bench.receiver.stop(10_000)
+    assert not bench.receiver.is_open
+    bench.give(audio(session, 1), A, 15_000)
+    assert not bench.receiver.is_open
+    answers = [answer for now in range(10_000, 200_000, 5000) for answer in bench.tick(now)]
+    assert answers == [(Close(session, CloseReason.TAKEN_OVER), A)] * 3
+
+
+def test_tells_the_lead_of_its_output():
+    [(accept, _)] = Bench(output_lead_ms=70).give(Open(nonce(1)), A, 0)
+    assert accept.output_lead_ms == 70
+
+
 def test_late_repetition_of_an_open_does_not_win_the_receiver_back():
     bench = Bench()
     bench.start(A, 1)

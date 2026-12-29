@@ -116,6 +116,30 @@ def test_new_receiver_does_not_change_the_delay_at_once(short_window):
     assert [box.connection.status.gaps for box in network.boxes] == [0, 0]
 
 
+def test_long_output_is_known_from_the_start():
+    network = Network(Sender(1, delay_us=None), held_up(20_000))
+    long, short = network.add(output_lead_ms=70), network.add()
+    network.run(10_000_000)
+    assert 70_000 + AdaptiveDelay.FIRST_US <= network.sender.delay_us < 70_000 + AdaptiveDelay.FIRST_US + 1000
+    assert [box.connection.status.gaps for box in (long, short)] == [0, 0]
+    assert long.connection.status.packets_late == 0
+
+
+def test_late_packets_make_a_delay_with_a_long_output_only_a_little_longer(short_window):
+    network = Network(Sender(1, delay_us=None), held_up(60_000, start=5_000_000))
+    network.add(output_lead_ms=70)
+    network.run(60_000_000)
+    assert 130_000 < network.sender.delay_us < 145_000
+
+
+def test_chosen_delay_leaves_time_for_the_output():
+    network = Network(Sender(1, delay_us=30_000))
+    box = network.add(output_lead_ms=70)
+    network.run(3_000_000)
+    assert network.sender.delay_us == 70_000 + AdaptiveDelay.SHORTEST_US
+    assert box.connection.status.gaps == 0
+
+
 def test_chosen_delay_stays():
     network = Network(Sender(1, delay_us=30_000), held_up(60_000))
     network.add()

@@ -74,7 +74,8 @@ class Receiver:
     """Session rules and playback. All times are in the receiver's own clock, in microseconds.
 
     clock_id names the clock when other receivers read the same one; None means the clock is not ready yet. With a code,
-    only senders that know it can play. A microphone needs a code, so that no stranger can listen.
+    only senders that know it can play. A microphone needs a code, so that no stranger can listen. output_lead_ms is the
+    longest time between `render` and playback.
     """
 
     def __init__(
@@ -85,6 +86,7 @@ class Receiver:
         max_gain: float = 1.0,
         code: str | None = None,
         has_mic: bool = False,
+        output_lead_ms: int = 0,
     ):
         if has_mic and code is None:
             raise ValueError("a microphone needs a code")
@@ -94,12 +96,13 @@ class Receiver:
         self._clock_epoch = 1
         self._max_gain = max_gain
         self._has_mic = has_mic
+        self._output_lead_ms = output_lead_ms
         self._playout = Playout(outputs)
         self._code = read_code(code) if code is not None else None
         self._session: Session | None = None
         self._pending: Session | None = None
         self._closes: list[tuple[int, bytes, Address]] = []
-        self._output_lead = 0
+        self._output_lead = output_lead_ms * 1000
 
     @property
     def is_open(self) -> bool:
@@ -169,6 +172,12 @@ class Receiver:
         if self._session:
             self._session.echo = None
 
+    def stop(self, now: int) -> None:
+        """End the running session, for example because the user stopped the sound at the receiver."""
+        if self._session:
+            self._send_away(self._session, now)
+            self._end_session()
+
     def _find(self, number: int, address: Address) -> Session | None:
         """Return the running or the pending session with this number and sender."""
         for session in (self._session, self._pending):
@@ -204,6 +213,7 @@ class Receiver:
             clock_id=self._clock_id,
             outputs=self._outputs,
             needs_code=int(self._code is not None),
+            output_lead_ms=self._output_lead_ms,
         )
         session.accept = seal(session.receiver_key, accept, context=data).pack()
         self._pending = session
@@ -220,12 +230,16 @@ class Receiver:
 
     def _start(self, session: Session, now: int) -> None:
         """Make the pending session the running one. Its first audio proved that the sender got the ACCEPT."""
-        if old := self._session:
-            close = seal(old.receiver_key, Close(old.session, CloseReason.TAKEN_OVER)).pack()
-            self._closes += [(now + i * CLOSE_PAUSE_US, close, old.address) for i in range(CLOSE_REPEATS)]
+        if self._session:
+            self._send_away(self._session, now)
         self._session = session
         self._pending = None
         self._playout.start()
+
+    def _send_away(self, session: Session, now: int) -> None:
+        """Tell the sender of a session that it has lost the receiver."""
+        close = seal(session.receiver_key, Close(session.session, CloseReason.TAKEN_OVER)).pack()
+        self._closes += [(now + i * CLOSE_PAUSE_US, close, session.address) for i in range(CLOSE_REPEATS)]
 
     def _on_audio(self, message: Audio, address: Address, now: int) -> None:
         session = self._find(message.session, address)

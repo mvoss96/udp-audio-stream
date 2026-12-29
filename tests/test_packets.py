@@ -11,7 +11,7 @@ SENDER_NONCE = bytes(range(0x10, 0x20))
 RECEIVER_NONCE = bytes(range(0x20, 0x30))
 EXAMPLES = {
     "OPEN": Open(nonce=SENDER_NONCE, channels=1, wants_mic=1),
-    "ACCEPT": Accept(SENDER_NONCE, RECEIVER_NONCE, 0xA1B2C3D4, 7, bytes.fromhex("0123456789ab"), 2, 1),
+    "ACCEPT": Accept(SENDER_NONCE, RECEIVER_NONCE, 0xA1B2C3D4, 7, bytes.fromhex("0123456789ab"), 2, 1, 8),
     "REJECT": Reject(SENDER_NONCE, 2),
     "CLOSE": Close(0xA1B2C3D4, 1),
     "AUDIO": Audio(0xA1B2C3D4, 480, 1_000_000, 7, 1, b"\x01\x00" * 240),

@@ -91,7 +91,7 @@ not checked.
 | 42 | `uint8[6]` | `clock_id` | identifies the clock, see [6.1](#61-the-receivers-clock) |
 | 48 | `uint8` | `outputs` | number of audio outputs |
 | 49 | `uint8` | `needs_code` | 1: this session is protected with a code. 0: it is open |
-| 50 | `uint8[2]` | padding | |
+| 50 | `uint16` | `output_lead_ms` | longest time between the moment when the receiver takes sound out of its buffer and playback, in milliseconds, see [6.5](#65-delay) |
 | 52 | `uint8[16]` | `tag` | |
 
 ### REJECT, receiver to sender, 24 bytes
@@ -109,7 +109,7 @@ not checked.
 | --- | --- | --- | --- |
 | 0 | | header | type 4 |
 | 4 | `uint32` | `session` | the session that ends |
-| 8 | `uint8` | `reason` | 1 `STOPPED`: the sender stops. 2 `TAKEN_OVER`: another sender uses the receiver now |
+| 8 | `uint8` | `reason` | 1 `STOPPED`: the sender stops. 2 `TAKEN_OVER`: the receiver is used by another sender or another source of sound now, or was stopped by its user |
 | 9 | `uint8[3]` | padding | |
 | 12 | `uint8[16]` | `tag` | |
 
@@ -214,12 +214,14 @@ sequenceDiagram
 5. The first valid `AUDIO` of the pending session makes it the running one. If another session was running, its sender
    gets `CLOSE(TAKEN_OVER)`. So the newest sender wins, but only after it has proved that it received the `ACCEPT` and,
    with a code, that it knows the code.
-6. `AUDIO` and `CLOSE` only count when `session`, address and port are those of the running or the pending session and,
+6. A receiver that is stopped by its user, or plays another source of sound, sends `CLOSE(TAKEN_OVER)` and ends the
+   session.
+7. `AUDIO` and `CLOSE` only count when `session`, address and port are those of the running or the pending session and,
    with a code, the `tag` is right. Everything else is dropped without an answer.
-7. `AUDIO` is *valid* when, in addition, `channels` matches and `frame` is a multiple of 240. It is *playable* when
+8. `AUDIO` is *valid* when, in addition, `channels` matches and `frame` is a multiple of 240. It is *playable* when
    also `clock_epoch` is the current one, `play_time` is not 0 and lies between 1 s in the past and the length of the
    receiver's buffer in the future.
-8. `MIC` is sent only in a running session whose `OPEN` had `wants_mic` 1. So nobody hears the microphone before proving
+9. `MIC` is sent only in a running session whose `OPEN` had `wants_mic` 1. So nobody hears the microphone before proving
    that they know the code. A muted microphone sends silence.
 
 ### 5.2 Sender
@@ -292,15 +294,19 @@ The delay is the time from the arrival of the fastest packets to playback. The s
 receivers, otherwise they would not stay in step. It can be fixed, or the sender adapts it to the network. The receivers
 do not notice a difference: they follow the play times, as they do with a clock that runs wrong.
 
-The reference sender adapts it like this:
+The delay consists of two parts. The first is the largest `output_lead_ms` of the receivers: some outputs always hold
+several blocks of sound, and what arrives later than that cannot be played on time. The second is the reserve for packets
+that arrive later than the fastest ones. Together they are at most 150 ms, because the buffer of a receiver holds 160 ms.
+
+The reference sender adapts the reserve like this:
 
 1. It starts with 40 ms and keeps at least this for 3 minutes.
-2. Every `STATUS` with a `min_margin_us` tells the needed delay: the delay in use minus `min_margin_us`. It counts as at
-   most 5 ms more than the delay in use, so that a single long stall changes little.
-3. The largest needed delay of all receivers from the last 3 minutes, plus 5 ms, is the wanted delay, within 15 to 100 ms.
-4. The delay rises with 2 ms per second and falls with 0.5 ms per second. It does not start to fall for less than 3 ms.
+2. Every `STATUS` with a `min_margin_us` tells the needed reserve: the reserve in use minus `min_margin_us`. It counts as at
+   most 5 ms more than the reserve in use, so that a single long stall changes little.
+3. The largest needed reserve of all receivers from the last 3 minutes, plus 5 ms, is the wanted one, within 15 to 100 ms.
+4. The reserve rises with 2 ms per second and falls with 0.5 ms per second. It does not start to fall for less than 3 ms.
 
-So it becomes up to 10 ms longer after a problem, more if the problem returns, and falls again after 3 minutes without
+So the delay becomes up to 10 ms longer after a problem, more if the problem returns, and falls again after 3 minutes without
 one. The wait is long because disturbances in a Wi-Fi network return: a delay that falls sooner has more gaps. It cannot
 prevent the first gap, because the report comes afterwards. While it moves, the sound is stretched or compressed by up
 to 0.2 %. For music without a picture a fixed, longer delay is therefore the better choice.
@@ -416,8 +422,8 @@ OPEN    55 41 01 01 10 11 12 13 14 15 16 17 18 19 1a 1b 1c 1d 1e 1f 80 bb 00 00 
 OPEN    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
 OPEN    00 00 00 00
 ACCEPT  55 41 01 02 10 11 12 13 14 15 16 17 18 19 1a 1b 1c 1d 1e 1f 20 21 22 23 24 25 26 27 28 29 2a 2b
-ACCEPT  2c 2d 2e 2f d4 c3 b2 a1 07 00 01 23 45 67 89 ab 02 01 00 00 3c 1d a1 ea 69 0e 93 6b 47 45 02 36
-ACCEPT  75 e2 89 8e
+ACCEPT  2c 2d 2e 2f d4 c3 b2 a1 07 00 01 23 45 67 89 ab 02 01 08 00 5c 08 a3 c2 b3 ee c5 b2 78 56 4b 80
+ACCEPT  f2 fd 98 e6
 REJECT  55 41 01 03 10 11 12 13 14 15 16 17 18 19 1a 1b 1c 1d 1e 1f 02 00 00 00
 CLOSE   55 41 01 04 d4 c3 b2 a1 01 00 00 00 f3 ca 57 f2 84 3e d1 8e bb 71 31 80 52 5e 64 ab
 AUDIO   55 41 01 05 d4 c3 b2 a1 e0 01 00 00 00 00 00 00 40 42 0f 00 00 00 00 00 07 00 01 00 00 00 00 00
@@ -430,7 +436,7 @@ MIC     ee 2e 65 74 53 55 1c 84 1c fa 8a 92 2f 4d f4 0e 53 07 f9 53 b1 64 69 73 
 ```
 
 They stand for: `nonce` 10 to 1f, `receiver_nonce` 20 to 2f, session 0xA1B2C3D4, clock epoch 7, clock id
-01:23:45:67:89:ab, one channel, two outputs, `wants_mic` 1; `REJECT(FORMAT)`; `CLOSE(STOPPED)` from the sender; frame 480 with play time
+01:23:45:67:89:ab, one channel, two outputs, output lead 8 ms, `wants_mic` 1; `REJECT(FORMAT)`; `CLOSE(STOPPED)` from the sender; frame 480 with play time
 1,000,000; a `STATUS` with number 9, frame 480 arrived at 960,000, 20 packets received, 1 late, 2 gaps, 480 concealed
 frames, margin −1500 µs, rate −20 ppm, −55 dBm, `PLAYING`; and a `MIC` with
 frame 240 and capture time 970,000.

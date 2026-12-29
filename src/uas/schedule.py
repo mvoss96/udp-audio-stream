@@ -4,6 +4,7 @@ from collections import deque
 
 MAX_SLEW_US = 2.5  # per packet, 500 us per second
 MAX_ERROR_US = 2000
+LONGEST_DELAY_US = 150_000  # the buffer of a receiver holds 160 ms
 
 
 def follow(start: float | None, wanted: int) -> float:
@@ -14,7 +15,10 @@ def follow(start: float | None, wanted: int) -> float:
 
 
 class AdaptiveDelay:
-    """The common delay of all receivers: a little longer after every problem, shorter after minutes without one."""
+    """The common delay of all receivers: a little longer after every problem, shorter after minutes without one.
+
+    The time that the outputs of the receivers need comes on top.
+    """
 
     FIRST_US = 40_000
     SHORTEST_US = 15_000

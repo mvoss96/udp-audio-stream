@@ -70,7 +70,7 @@ def test_close_from_the_receiver():
     peer.connection.receive(Close(6, CloseReason.TAKEN_OVER).pack(), 0)
     assert peer.connection.state is ConnectionState.STREAMING
     peer.connection.receive(Close(5, CloseReason.TAKEN_OVER).pack(), 0)
-    assert peer.connection.reason == "another sender took over"
+    assert peer.connection.reason == "the receiver was stopped or taken over"
 
 
 def test_missing_status_ends_the_connection():
@@ -258,7 +258,7 @@ def test_forged_messages_from_the_receiver_are_ignored():
     peer.connection.receive(seal(key, status).pack(), 0)
     assert peer.connection.status.packets_received == 1
     peer.connection.receive(seal(key, Close(5, CloseReason.TAKEN_OVER)).pack(), 0)
-    assert peer.connection.reason == "another sender took over"
+    assert peer.connection.reason == "the receiver was stopped or taken over"
 
 
 def test_microphone_needs_a_code():

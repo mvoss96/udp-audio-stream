@@ -74,6 +74,13 @@ void Receiver::break_clock(const uint8_t *clock_id) {
     this->session_->echo_frame = NO_ECHO;
 }
 
+void Receiver::stop(int64_t now) {
+  if (!this->session_)
+    return;
+  this->send_away_(now);
+  this->end_session_();
+}
+
 /// Return the running or the pending session with this number and sender.
 std::unique_ptr<Receiver::Session> *Receiver::find_(uint32_t number, const Address &address) {
   for (auto *session : {&this->session_, &this->pending_}) {
@@ -114,6 +121,7 @@ void Receiver::on_open_(const OpenMessage &message, const Address &address, int6
   memcpy(accept.clock_id, this->clock_id_, CLOCK_ID_SIZE);
   accept.outputs = this->outputs_;
   accept.needs_code = !this->code_.empty();
+  accept.output_lead_ms = this->output_lead_ms_;
   if (accept.needs_code) {
     session->keys = std::make_unique<SessionKeys>(this->code_, message.nonce, accept.receiver_nonce);
     session->keys->seal(reinterpret_cast<uint8_t *>(&accept), offsetof(AcceptMessage, tag), 0,
@@ -137,17 +145,21 @@ void Receiver::on_close_(CloseMessage &message, const Address &address) {
   }
 }
 
+/// Tell the running session's sender that it has lost the receiver.
+void Receiver::send_away_(int64_t now) {
+  CloseMessage close{};
+  close.session = this->session_->accept.session;
+  close.reason = CLOSE_TAKEN_OVER;
+  if (this->session_->keys)
+    this->session_->keys->seal(reinterpret_cast<uint8_t *>(&close), offsetof(CloseMessage, tag), close.reason);
+  for (int i = 0; i < CLOSE_REPEATS; i++)
+    this->closes_.push_back({now + i * CLOSE_PAUSE_US, close, this->session_->address});
+}
+
 /// Make the pending session the running one. Its first audio proved that the sender got the ACCEPT.
 void Receiver::start_pending_(int64_t now) {
-  if (this->session_) {
-    CloseMessage close{};
-    close.session = this->session_->accept.session;
-    close.reason = CLOSE_TAKEN_OVER;
-    if (this->session_->keys)
-      this->session_->keys->seal(reinterpret_cast<uint8_t *>(&close), offsetof(CloseMessage, tag), close.reason);
-    for (int i = 0; i < CLOSE_REPEATS; i++)
-      this->closes_.push_back({now + i * CLOSE_PAUSE_US, close, this->session_->address});
-  }
+  if (this->session_)
+    this->send_away_(now);
   this->session_ = std::move(this->pending_);
   this->session_->next_status = now + STATUS_US;
   this->playout_.start();

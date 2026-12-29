@@ -67,7 +67,7 @@ class Open(Message):
 @dataclass(frozen=True)
 class Accept(Message):
     TYPE = 2
-    LAYOUT = struct.Struct("<2sBB 16s16sIH6sBB 2x 16s")
+    LAYOUT = struct.Struct("<2sBB 16s16sIH6sBBH 16s")
 
     nonce: bytes
     receiver_nonce: bytes
@@ -76,6 +76,7 @@ class Accept(Message):
     clock_id: bytes
     outputs: int
     needs_code: int
+    output_lead_ms: int = 0
     tag: bytes = NO_TAG
 
     @property

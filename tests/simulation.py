@@ -31,6 +31,7 @@ class Box:
     connection: Connection
     clock_offset: int
     clock_ppm: float
+    output_lead: int
     blocks: list[tuple[int, np.ndarray]] = field(default_factory=list)  # network time, samples
     heard: list[tuple[int, np.ndarray]] = field(default_factory=list)  # the same for its microphone
     recorded_packets: int = 0
@@ -68,6 +69,7 @@ class Network:
         clock_offset: int = 0,
         clock_ppm: float = 0,
         code: str | None = None,
+        output_lead_ms: int = 0,
         **options,
     ) -> Box:
         number = len(self.boxes)
@@ -84,7 +86,8 @@ class Network:
 
         has_mic = options.get("with_microphone", False)
         connection = self.sender.connect(to_box, self.time, code=code, **options)
-        box = Box(Receiver(to_sender, 1, clock_id, code=code, has_mic=has_mic), connection, clock_offset, clock_ppm)
+        receiver = Receiver(to_sender, 1, clock_id, code=code, has_mic=has_mic, output_lead_ms=output_lead_ms)
+        box = Box(receiver, connection, clock_offset, clock_ppm, output_lead_ms * 1000 or OUTPUT_LEAD_US)
         self.boxes.append(box)
         self._at(self.time, lambda: self._render(box))
         if has_mic:
@@ -116,7 +119,7 @@ class Network:
     def _render(self, box: Box) -> None:
         now = box.clock(self.time)
         box.receiver.tick(now)
-        leaves = self.time + OUTPUT_LEAD_US
+        leaves = self.time + box.output_lead
         box.blocks.append((leaves, box.receiver.render(box.clock(leaves), now)))
         self._at(self.time + BLOCK_US, lambda: self._render(box))
 

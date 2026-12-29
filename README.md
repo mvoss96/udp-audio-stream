@@ -67,7 +67,7 @@ external_components:
 
 | Option | Meaning |
 | --- | --- |
-| `bclk_pin`, `lrclk_pin`, `dout_pin` | pins of the I2S output, required |
+| `bclk_pin`, `lrclk_pin`, `dout_pin` | pins of the I2S output, required without a [media player](#as-a-source-of-a-media-player) |
 | `outputs` | `1` for a single speaker, `2` for stereo. Default `2` |
 | `max_volume` | how loud volume 100 % of the sender is. Default `100%` |
 | `code` | 16 characters, written like the codes of `uas-receive`. Without it everybody in the network can play |
@@ -76,6 +76,34 @@ external_components:
 - `power_save_mode: none` is needed. Otherwise the chip sleeps between packets and they arrive late.
 - Wi-Fi 6 is switched off, because access points then delay the packets.
 - There is no microphone. A sender that asks for one is rejected.
+
+### As a source of a media player
+
+A radio or another device with a media player does not give up its I2S output. There, UDP Audio Stream is one more source
+of ESPHome's `speaker_source` player, and the pins are left out:
+
+```yaml
+udp_audio_stream:
+  outputs: 1
+
+media_source:
+  - platform: udp_audio_stream
+    id: udp_source
+
+media_player:
+  - platform: speaker_source
+    media_pipeline:
+      speaker: my_speaker
+      sources:
+        - udp_source
+```
+
+- A sender that starts to play takes the player over from the other source. Stopping the player, or playing something else
+  on it, ends the session of the sender.
+- The volume of the player and the one of the sender both apply.
+- ESPHome's I2S speaker holds 50 ms of sound and takes the next 10 ms at once. The receiver therefore asks for the sound 70 ms
+  before playback instead of 8 ms, and the delay is longer by that much.
+- The sound buffer of 31 KB is kept in PSRAM if there is any.
 
 Tested on the ESP32-C5, ESP32, ESP32-C3 and ESP32-S3, so far without an amplifier or converter: the gaps come from the
 reports of the receivers, and nobody has listened to the output yet. With encrypted stereo about 80 % of the processor of
