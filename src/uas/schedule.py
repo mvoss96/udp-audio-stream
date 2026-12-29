@@ -14,12 +14,12 @@ def follow(start: float | None, wanted: int) -> float:
 
 
 class AdaptiveDelay:
-    """The common delay of all receivers: a little longer after every problem, slowly shorter when there is none."""
+    """The common delay of all receivers: a little longer after every problem, shorter after minutes without one."""
 
     FIRST_US = 40_000
     SHORTEST_US = 15_000
     LONGEST_US = 100_000
-    WINDOW_US = 30_000_000
+    WINDOW_US = 180_000_000
     RESERVE_US = 5000
     STEP_US = 5000
     HOLD_US = 3000
@@ -35,6 +35,9 @@ class AdaptiveDelay:
         """Take the delay with which the slowest packet of a STATUS would just have been in time."""
         while self._needed and self._needed[0][0] < now - self.WINDOW_US:
             self._needed.popleft()
+        if not self._needed:
+            # Nothing is known about the network, so the delay in use has to prove itself for a whole window
+            self._needed.append((now, self.value - self.RESERVE_US))
         # A single long stall must not make the delay much longer, but repeated ones add up
         self._needed.append((now, min(needed, self.value + self.STEP_US)))
 

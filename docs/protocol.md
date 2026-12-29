@@ -294,15 +294,16 @@ do not notice a difference: they follow the play times, as they do with a clock 
 
 The reference sender adapts it like this:
 
-1. It starts with 40 ms.
+1. It starts with 40 ms and keeps at least this for 3 minutes.
 2. Every `STATUS` with a `min_margin_us` tells the needed delay: the delay in use minus `min_margin_us`. It counts as at
    most 5 ms more than the delay in use, so that a single long stall changes little.
-3. The largest needed delay of all receivers from the last 30 s, plus 5 ms, is the wanted delay, within 15 to 100 ms.
+3. The largest needed delay of all receivers from the last 3 minutes, plus 5 ms, is the wanted delay, within 15 to 100 ms.
 4. The delay rises with 2 ms per second and falls with 0.5 ms per second. It does not start to fall for less than 3 ms.
 
-So it becomes up to 10 ms longer after a problem, more if the problem returns, and falls again after 30 s without one.
-It cannot prevent the first gap, because the report comes afterwards. While it moves, the sound is stretched or
-compressed by up to 0.2 %. For music without a picture a fixed, longer delay is therefore the better choice.
+So it becomes up to 10 ms longer after a problem, more if the problem returns, and falls again after 3 minutes without
+one. The wait is long because disturbances in a Wi-Fi network return: a delay that falls sooner has more gaps. It cannot
+prevent the first gap, because the report comes afterwards. While it moves, the sound is stretched or compressed by up
+to 0.2 %. For music without a picture a fixed, longer delay is therefore the better choice.
 
 ## 7. Playback
 

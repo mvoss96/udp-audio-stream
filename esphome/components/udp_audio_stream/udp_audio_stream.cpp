@@ -72,10 +72,11 @@ void UdpAudioStream::dump_config() {
 }
 
 void UdpAudioStream::announce_() {
-  const std::string id = get_mac_address();
+  char id[MAC_ADDRESS_BUFFER_SIZE];
+  get_mac_address_into_buffer(id);
   const std::string version = to_string(VERSION), outputs = to_string(this->outputs_);
   mdns_txt_item_t texts[] = {
-      {"id", id.c_str()},           {"ver", version.c_str()},
+      {"id", id},                   {"ver", version.c_str()},
       {"out", outputs.c_str()},     {"code", this->code_.empty() ? "0" : "1"},
       {"mic", "0"},
   };
