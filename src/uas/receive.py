@@ -1,0 +1,87 @@
+"""Program uas-receive: plays into a WAV file as if the file were a sound output."""
+
+import argparse
+import select
+import socket
+import wave
+from collections.abc import Callable
+
+import numpy as np
+
+from .discovery import announce
+from .net import clock, local_address
+from .packets import SAMPLE_RATE
+from .playout import BLOCK_FRAMES, BLOCK_US, FADE_FRAMES
+from .receiver import Receiver
+
+DEFAULT_PORT = 6990
+FADE_BLOCKS = FADE_FRAMES // BLOCK_FRAMES
+
+
+def run(sock: socket.socket, receiver: Receiver, write: Callable[[np.ndarray], None], once: bool = False) -> None:
+    """Serve senders. Sound is written while a session is open; with `once`, return after the first one."""
+    sock.setblocking(False)
+    due = clock()
+    blocks_left = 0
+    while True:
+        select.select([sock], [], [], max(due - clock(), 0) / 1_000_000)
+        while True:
+            try:
+                data, address = sock.recvfrom(2048)
+            except BlockingIOError:
+                break
+            except ConnectionResetError:  # Windows reports here that an earlier answer was not deliverable
+                continue
+            receiver.receive(data, address, clock())
+        receiver.tick(clock())
+
+        while due <= clock():
+            block = receiver.render(due, due)
+            due += BLOCK_US
+            if receiver.is_open:
+                blocks_left = FADE_BLOCKS
+            elif blocks_left > 0:
+                blocks_left -= 1
+                if once and blocks_left == 0:
+                    write(block)
+                    return
+            else:
+                continue
+            write(block)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Receive UDP Audio Stream and write the sound to a WAV file.")
+    parser.add_argument("file", help="WAV file to write")
+    parser.add_argument("--name", default=socket.gethostname(), help="name in the sender's list")
+    parser.add_argument("--port", type=int, default=DEFAULT_PORT)
+    parser.add_argument("--outputs", type=int, choices=(1, 2), default=2)
+    parser.add_argument("--max-gain", type=float, default=1.0, help="factor from 0 to 1 that limits the volume")
+    parser.add_argument("--address", help="own IPv4 address, for computers with several network adapters")
+    parser.add_argument("--once", action="store_true", help="exit when the first session ends")
+    args = parser.parse_args()
+
+    address = args.address or local_address()
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock, wave.open(args.file, "wb") as file:
+        sock.bind((address, args.port))
+        file.setnchannels(args.outputs)
+        file.setsampwidth(2)
+        file.setframerate(SAMPLE_RATE)
+
+        def send(data: bytes, to: tuple[str, int]) -> None:
+            try:
+                sock.sendto(data, to)
+            except OSError:
+                pass  # counts as a lost packet
+
+        receiver = Receiver(send, args.outputs, max_gain=args.max_gain)
+        with announce(args.name, address, args.port, args.outputs):
+            print(f"{args.name} is ready at {address}:{args.port}", flush=True)
+            try:
+                run(sock, receiver, lambda block: file.writeframesraw(block.tobytes()), args.once)
+            except KeyboardInterrupt:
+                pass
+
+
+if __name__ == "__main__":
+    main()

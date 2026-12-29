@@ -1,0 +1,248 @@
+"""A sender: plays one sound on any number of receivers at the same time.
+
+Like the receiver, the classes know neither sockets nor clocks.
+"""
+
+import random
+from collections import deque
+from collections.abc import Callable
+from enum import Enum
+
+import numpy as np
+
+from .packets import (
+    NO_CLOCK,
+    NO_ECHO,
+    PACKET_FRAMES,
+    Accept,
+    Audio,
+    Close,
+    CloseReason,
+    Open,
+    Reject,
+    Status,
+    frame_time,
+    parse,
+    parse_foreign,
+)
+
+OPEN_PAUSE_US = 100_000
+OPEN_TIMEOUT_US = 3_000_000
+STATUS_TIMEOUT_US = 5_000_000
+CLOSE_REPEATS = 3
+CLOSE_PAUSE_US = 20_000
+
+MIN_ARRIVALS = 3
+ARRIVAL_WINDOW = 50  # STATUS messages, 5 seconds
+MAX_SLEW_US = 2.5  # per packet, 500 us per second
+MAX_SCHEDULE_ERROR_US = 2000
+
+
+class ConnectionState(Enum):
+    OPENING = "opening"
+    STREAMING = "streaming"
+    CLOSED = "closed"
+
+
+def mix_matrix(part: str, inputs: int) -> np.ndarray:
+    """Return the factors that make a receiver's channels from the source's channels.
+
+    part is "stereo", "mono", "left", "right" or the number of a source channel, starting at 1.
+    """
+    sources = np.eye(inputs, dtype=np.float32)
+    left, right = sources[0], sources[min(1, inputs - 1)]
+    match part:
+        case "stereo":
+            columns = [left, right]
+        case "mono":
+            columns = [(left + right) / 2]
+        case "left":
+            columns = [left]
+        case "right":
+            columns = [right]
+        case _ if part.isdecimal() and 1 <= int(part) <= inputs:
+            columns = [sources[int(part) - 1]]
+        case _:
+            raise ValueError(f"the source has no channel {part!r}")
+    return np.stack(columns, axis=1)
+
+
+class Connection:
+    """The session with one receiver. Times are in the sender's clock, except where noted, in microseconds."""
+
+    def __init__(self, send: Callable[[bytes], None], part: str, volume: float, inputs: int, now: int):
+        self._send = send
+        self._inputs = inputs
+        self._mix = self._next_mix = mix_matrix(part, inputs) * volume
+        self._nonce = random.getrandbits(32)
+        self._opened = now
+        self._next_open = now
+        self._closes: list[int] = []
+        self._session = 0
+        self._clock_epoch = 0
+        self._clock_id = NO_CLOCK
+        self._last_status: int | None = None
+        self._arrivals: deque[int] = deque(maxlen=ARRIVAL_WINDOW)
+        self._is_clock_new = False
+        self.state = ConnectionState.OPENING
+        self.reason = ""
+        self.status: Status | None = None
+
+    @property
+    def clock_group(self) -> object:
+        """Receivers with the same group read the same clock. A receiver's own clock is a group of its own."""
+        return self if self._clock_id == NO_CLOCK else self._clock_id
+
+    @property
+    def fastest_arrival(self) -> int | None:
+        """Shortest time between the start of the stream and a packet's arrival, in the receiver's clock."""
+        return min(self._arrivals) if len(self._arrivals) >= MIN_ARRIVALS else None
+
+    @property
+    def is_measuring(self) -> bool:
+        """Whether the receiver changed its clock and has not reported enough arrivals since."""
+        return self._is_clock_new and self.fastest_arrival is None
+
+    def set_output(self, part: str, volume: float) -> None:
+        """Change what the receiver plays, with a ramp over the next packet."""
+        mix = mix_matrix(part, self._inputs) * volume
+        if mix.shape != self._mix.shape:
+            raise ValueError("changing between one and two channels needs a new connection")
+        self._next_mix = mix
+
+    def receive(self, data: bytes, now: int) -> None:
+        """Handle a packet from the receiver."""
+        if self.state is ConnectionState.OPENING:
+            if (foreign := parse_foreign(data, Reject.TYPE)) and foreign[1] == self._nonce:
+                self._end(f"the receiver speaks protocol version {foreign[0]}")
+
+        match parse(data):
+            case Accept() as message if self.state is ConnectionState.OPENING and message.nonce == self._nonce:
+                self._session = message.session
+                self._clock_epoch = message.clock_epoch
+                self._clock_id = message.clock_id
+                self.state = ConnectionState.STREAMING
+            case Reject() as message if self.state is ConnectionState.OPENING and message.nonce == self._nonce:
+                self._end("the receiver does not support the format")
+            case Close() as message if self.state is ConnectionState.STREAMING and message.session == self._session:
+                taken_over = message.reason == CloseReason.TAKEN_OVER
+                self._end("another sender took over" if taken_over else "connection lost")
+            case Status() as message if self.state is ConnectionState.STREAMING and message.session == self._session:
+                self._on_status(message, now)
+
+    def tick(self, now: int) -> None:
+        """Send what is due and notice a receiver that is gone. Call it every few milliseconds."""
+        while self._closes and self._closes[0] <= now:
+            self._closes.pop(0)
+            self._send(Close(self._session, CloseReason.STOPPED).pack())
+
+        if self.state is ConnectionState.OPENING:
+            if now - self._opened > OPEN_TIMEOUT_US:
+                self._end("no answer")
+            elif self._next_open <= now:
+                self._next_open = now + OPEN_PAUSE_US
+                self._send(Open(self._nonce, channels=self._mix.shape[1]).pack())
+        elif self.state is ConnectionState.STREAMING:
+            if self._last_status is not None and now - self._last_status > STATUS_TIMEOUT_US:
+                self._end("connection lost")
+
+    def close(self, now: int) -> None:
+        """Stop the receiver. Keep calling `tick` until `is_done`."""
+        if self.state is ConnectionState.STREAMING:
+            self._closes = [now + i * CLOSE_PAUSE_US for i in range(CLOSE_REPEATS)]
+        self._end("stopped")
+
+    @property
+    def is_done(self) -> bool:
+        return self.state is ConnectionState.CLOSED and not self._closes
+
+    def send_audio(self, frame: int, play_time: int, samples: np.ndarray, now: int) -> None:
+        """Send one packet. `samples` holds 240 frames with all channels of the source."""
+        if self._last_status is None:
+            self._last_status = now
+
+        mixed = samples @ self._next_mix
+        if self._mix is not self._next_mix:
+            ramp = np.linspace(0, 1, PACKET_FRAMES, dtype=np.float32)[:, None]
+            mixed = samples @ self._mix * (1 - ramp) + mixed * ramp
+            self._mix = self._next_mix
+
+        data = np.clip(np.rint(mixed), -32768, 32767).astype("<i2").tobytes()
+        self._send(Audio(self._session, frame, play_time, self._clock_epoch, mixed.shape[1], data).pack())
+
+    def _on_status(self, message: Status, now: int) -> None:
+        # The counter only rises, so a lower one belongs to a message that was overtaken
+        if self.status and message.packets_received < self.status.packets_received:
+            return
+
+        self.status = message
+        self._last_status = now
+        if (message.clock_epoch, message.clock_id) != (self._clock_epoch, self._clock_id):
+            self._clock_epoch = message.clock_epoch
+            self._clock_id = message.clock_id
+            self._is_clock_new = True
+            self._arrivals.clear()
+        if message.echo_frame != NO_ECHO:
+            self._arrivals.append(message.echo_rx_time - frame_time(message.echo_frame))
+
+    def _end(self, reason: str) -> None:
+        if self.state is not ConnectionState.CLOSED:
+            self.state = ConnectionState.CLOSED
+            self.reason = reason
+
+
+class Sender:
+    """Numbers the frames of one sound and decides when each of them is played.
+
+    delay_us is the time between the arrival of the fastest packets and their playback.
+    """
+
+    def __init__(self, inputs: int = 2, delay_us: int = 40_000):
+        self._inputs = inputs
+        self.delay_us = delay_us
+        self.connections: list[Connection] = []
+        self._frame = 0
+        self._starts: dict[object, float] = {}
+
+    def connect(self, send: Callable[[bytes], None], now: int, part: str = "mono", volume: float = 1.0) -> Connection:
+        """Open a session. `send` delivers a packet to the receiver."""
+        connection = Connection(send, part, volume, self._inputs, now)
+        self.connections.append(connection)
+        return connection
+
+    def tick(self, now: int) -> None:
+        for connection in self.connections:
+            connection.tick(now)
+        self.connections = [connection for connection in self.connections if not connection.is_done]
+
+    def write(self, samples: np.ndarray, now: int) -> None:
+        """Send the next 240 frames, one column per source channel. Call it as soon as the frames exist."""
+        streaming = [c for c in self.connections if c.state is ConnectionState.STREAMING]
+        self._update_schedule(streaming)
+        samples = samples.astype(np.float32)
+        for connection in streaming:
+            start = self._starts.get(connection.clock_group)
+            play_time = 0 if start is None or connection.is_measuring else round(start) + frame_time(self._frame)
+            connection.send_audio(self._frame, play_time, samples, now)
+        self._frame += PACKET_FRAMES
+
+    def skip(self, packets: int) -> None:
+        """Leave out packets that are too old to be sent. The receivers treat them as lost."""
+        self._frame += packets * PACKET_FRAMES
+
+    def _update_schedule(self, streaming: list[Connection]) -> None:
+        """Set the play time of frame 0 for every clock group, from its receiver with the slowest path."""
+        slowest: dict[object, int] = {}
+        for connection in streaming:
+            if (arrival := connection.fastest_arrival) is not None:
+                group = connection.clock_group
+                slowest[group] = max(arrival, slowest.get(group, arrival))
+
+        starts = {}
+        for group, arrival in slowest.items():
+            wanted = arrival + self.delay_us
+            start = self._starts.get(group, wanted)
+            error = wanted - start
+            is_jump = abs(error) > MAX_SCHEDULE_ERROR_US
+            starts[group] = wanted if is_jump else start + max(-MAX_SLEW_US, min(MAX_SLEW_US, error))
+        self._starts = starts

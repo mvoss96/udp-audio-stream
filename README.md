@@ -1,0 +1,64 @@
+# UDP Audio Stream
+
+A small protocol for wireless speakers in the home network: uncompressed sound over UDP with a delay well below 100 ms,
+and several speakers in step. This repository holds the [specification](docs/protocol.md), a reference sender and a
+reference receiver in Python.
+
+**Status: draft.** The packet layouts can still change, and there is no encryption or access control yet.
+
+## What it does
+
+- One sender, any number of receivers. Each receiver gets one or two channels, so stereo pairs and surround speakers work.
+- Receivers that read the same clock, such as the clock of the Wi-Fi access point, play the same frame at the same time.
+- Receivers are found with mDNS (`_udpaudio._udp`).
+- 48 kHz, 16 bit, packets of 5 ms. Lost packets are faded out, never repeated.
+
+## Try it
+
+Python 3.11 or newer. The receiver writes what it would play into a WAV file, so nothing is audible and the result can
+be compared with the source.
+
+```
+pip install .
+
+uas-receive left.wav  --name "Desk left"  --port 6990 --outputs 1
+uas-receive right.wav --name "Desk right" --port 6991 --outputs 1
+
+uas-send                                              # list the receivers
+uas-send music.wav "Desk left=left" "Desk right=right" --volume 0.5
+```
+
+The source must be a WAV file with 48 kHz and 16 bit. After the `=` stands what a receiver plays: `stereo`, `mono`,
+`left`, `right` or the number of a channel in the file. End a receiver with Ctrl+C.
+
+## Code
+
+| File in `src/uas` | Content |
+| --- | --- |
+| `packets.py` | the six messages |
+| `receiver.py` | session rules of the receiver |
+| `playout.py` | buffer, drift correction and fades of the receiver |
+| `sender.py` | connections, schedule and channels of the sender |
+| `discovery.py` | mDNS |
+| `receive.py`, `send.py` | the two programs with their sockets |
+
+`packets.py`, `receiver.py`, `playout.py` and `sender.py` use neither sockets nor a clock of their own: packets and times
+are passed in. The tests use this to run sender and receivers in virtual time, with jitter, loss, stalls and clocks that
+run wrong.
+
+```
+pip install pytest
+python -m pytest
+```
+
+## Limits of the reference programs
+
+- The receiver uses the computer's own clock. Two of them follow their schedules independently and are not a shared clock
+  group.
+- On Windows the sender does not mark its packets as voice. Windows refuses DSCP 56 through the normal socket option and
+  needs its qWAVE library for it.
+- The receiver has no audio output, only the WAV file.
+
+## License
+
+MIT
