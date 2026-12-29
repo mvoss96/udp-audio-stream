@@ -74,7 +74,7 @@ class Playout:
 
     def take_rate_ppm(self) -> int:
         """Return how much the sound was stretched (+) or compressed (-) since the last call."""
-        rate = 1_000_000 * self._stretched_frames // max(self._rendered_frames, 1)
+        rate = int(1_000_000 * self._stretched_frames / max(self._rendered_frames, 1))
         self._stretched_frames = 0
         self._rendered_frames = 0
         return rate

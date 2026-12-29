@@ -2,7 +2,7 @@
 
 A small protocol for wireless speakers in the home network: uncompressed sound over UDP with a delay well below 100 ms,
 and several speakers in step. This repository holds the [specification](docs/protocol.md), a reference sender and a
-reference receiver in Python.
+reference receiver in Python, and a receiver for ESP32 as an ESPHome component.
 
 **Status: draft.** The packet layouts can still change.
 
@@ -50,6 +50,27 @@ uas-receive heard.wav --name Headset --microphone voice.wav --code
 uas-send music.wav Headset --code Headset=K7QF-0112-3456-789A --microphone Headset=recorded.wav
 ```
 
+## Speaker with an ESP32
+
+`esphome/components/udp_audio_stream` turns an ESP32 with an I2S amplifier or converter into a receiver.
+[`esphome/example.yaml`](esphome/example.yaml) is a complete configuration.
+
+| Option | Meaning |
+| --- | --- |
+| `bclk_pin`, `lrclk_pin`, `dout_pin` | pins of the I2S output, required |
+| `outputs` | `1` for a single speaker, `2` for stereo. Default `2` |
+| `max_volume` | how loud volume 100 % of the sender is. Default `100%` |
+| `code` | 16 characters, written like the codes of `uas-receive`. Without it everybody in the network can play |
+
+- The clock is the one of the Wi-Fi access point, so all speakers at the same access point play in step.
+- `power_save_mode: none` is needed. Otherwise the chip sleeps between packets and they arrive late.
+- Wi-Fi 6 is switched off, because access points then delay the packets.
+- There is no microphone. A sender that asks for one is rejected.
+
+Only the ESP32-C5 has been tested. With encrypted stereo about 80 % of its processor stays idle. In one home network, with
+the sender on a network cable, a delay of 40 ms had no gaps in 55 s on 5 GHz. On 2.4 GHz it had 16 gaps in 48 s, and
+60 ms had none in 30 s.
+
 ## Code
 
 | File in `src/uas` | Content |
@@ -73,14 +94,22 @@ pip install pytest
 python -m pytest
 ```
 
+`packets.h`, `security.cpp`, `playout.cpp` and `receiver.cpp` of the ESPHome component do not need an ESP32 either. With
+`--cpp` the tests compile them with `g++` and run against them instead of `receiver.py`, and the same packets go to both
+receivers to compare sound and reports. This needs the development files of Mbed TLS 3.
+
+```
+python -m pytest --cpp
+```
+
 ## Limits of the reference programs
 
 - Codes on the command line are visible to other programs on the same computer.
-- The receiver uses the computer's own clock. Two of them follow their schedules independently and are not a shared clock
+- The receiver in Python uses the computer's own clock. Two of them follow their schedules independently and are not a shared clock
   group.
 - On Windows the sender does not mark its packets as voice. Windows refuses DSCP 56 through the normal socket option and
   needs its qWAVE library for it.
-- The receiver has no audio output and no real microphone, only WAV files.
+- The receiver in Python has no audio output and no real microphone, only WAV files.
 
 ## License
 
