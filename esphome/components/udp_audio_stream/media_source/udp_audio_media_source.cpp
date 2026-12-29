@@ -17,14 +17,14 @@ static constexpr char PLAY_URI[] = "udpaudio://current";
 static constexpr int64_t QUEUE_US = 65000;
 static constexpr int64_t SPEAKER_BUFFER_US = 10000;
 static constexpr int64_t SPEAKER_OUTPUT_US = 50000;
-static constexpr uint32_t DRAIN_MS = 100;
 static constexpr uint32_t START_TIMEOUT_MS = 5000;
 
 uint16_t UdpAudioMediaSource::get_lead_ms() const { return (QUEUE_US + BLOCK_US + 999) / 1000; }
 
 bool UdpAudioMediaSource::start_output() {
-  return xTaskCreate([](void *self) { static_cast<UdpAudioMediaSource *>(self)->play_(); }, "uas_play", 4096, this, 18,
-                     &this->task_) == pdPASS;
+  // On core 0, whose timer ends the waits of this task. On core 1 of an ESP32-S3 it often woke up to 20 ms late.
+  return xTaskCreatePinnedToCore([](void *self) { static_cast<UdpAudioMediaSource *>(self)->play_(); }, "uas_play", 4096,
+                                 this, 18, &this->task_, 0) == pdPASS;
 }
 
 void UdpAudioMediaSource::loop() {
@@ -96,9 +96,16 @@ void UdpAudioMediaSource::play_() {
   const size_t size = BLOCK_FRAMES * outputs * sizeof(int16_t);
   int16_t block[BLOCK_FRAMES * MAX_OUTPUTS];
   int64_t written = 0;  // frames
+  // Silence that the speaker put in when it ran empty and has not reported yet, and how much was written before it
+  int64_t silence = 0, written_before = 0;
+  int times_empty = 0;
   while (true) {
     if (!this->is_playing_) {
-      written = 0;
+      // Not at each time, because writing a log message takes milliseconds
+      if (times_empty > 0)
+        ESP_LOGD(TAG, "Speaker ran empty %d times", times_empty);
+      times_empty = 0;
+      written = silence = 0;
       ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
       continue;
     }
@@ -107,7 +114,9 @@ void UdpAudioMediaSource::play_() {
     const int64_t played = this->played_, played_at = this->played_at_;
     portEXIT_CRITICAL(&this->played_lock_);
     const int64_t queued = (written - played) * 125 / 6;
-    const int64_t play_time = played_at + queued;
+    if (played > written_before)
+      silence = 0;
+    int64_t play_time = played_at + queued + silence;
     const int64_t now = esp_timer_get_time();
     if (played_at == 0) {
       // Silence until the speaker reports its first buffer
@@ -116,17 +125,17 @@ void UdpAudioMediaSource::play_() {
         continue;
       }
       memset(block, 0, size);
-    } else if (play_time < now + SPEAKER_OUTPUT_US) {
-      // The speaker ran empty and has put silence of unknown length in between
-      ESP_LOGD(TAG, "Speaker ran empty");
-      vTaskDelay(pdMS_TO_TICKS(DRAIN_MS));
-      this->reset_count_();
-      written = 0;
-      continue;
     } else if (play_time >= now + QUEUE_US) {
       vTaskDelay(1);
       continue;
     } else {
+      const int64_t missing = now + SPEAKER_OUTPUT_US - play_time;
+      if (missing > 0) {
+        times_empty++;
+        play_time += missing;
+        silence += missing;
+        written_before = written;
+      }
       this->parent_->render(play_time, block);
     }
 

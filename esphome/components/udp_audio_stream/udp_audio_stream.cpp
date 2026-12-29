@@ -64,16 +64,18 @@ void UdpAudioStream::setup() {
 #endif
 
   this->announce_();
-  xTaskCreate([](void *self) { static_cast<UdpAudioStream *>(self)->receive_(); }, "uas_receive", 8192, this, 17,
-              nullptr);
+  if (!this->task_.create([](void *self) { static_cast<UdpAudioStream *>(self)->receive_(); }, "uas_receive", 8192,
+                          this, 17, this->task_stack_in_psram_))
+    this->mark_failed();
 }
 
 void UdpAudioStream::dump_config() {
   ESP_LOGCONFIG(TAG,
                 "UDP Audio Stream:\n"
                 "  Outputs: %d\n"
-                "  Code: %s",
-                this->outputs_, YESNO(!this->code_.empty()));
+                "  Code: %s\n"
+                "  Task stack in PSRAM: %s",
+                this->outputs_, YESNO(!this->code_.empty()), YESNO(this->task_stack_in_psram_));
 }
 
 void UdpAudioStream::announce_() {
@@ -115,11 +117,11 @@ void UdpAudioStream::receive_() {
         recvfrom(this->socket_, packet, sizeof(packet), 0, reinterpret_cast<sockaddr *>(&from), &from_size);
     const int64_t now = esp_timer_get_time();
 
-    xSemaphoreTake(this->mutex_, portMAX_DELAY);
     if (now >= next_reading) {
       this->update_clock_();
       next_reading = now + CLOCK_READING_US;
     }
+    xSemaphoreTake(this->mutex_, portMAX_DELAY);
     if (size > 0)
       this->receiver_->receive(packet, size, {from.sin_addr.s_addr, from.sin_port}, now + this->clock_offset_);
     this->receiver_->tick(now + this->clock_offset_);
@@ -132,6 +134,7 @@ void UdpAudioStream::receive_() {
 }
 
 /// Compare the local time with the access point's time (TSF, sent in every beacon).
+/// The Wi-Fi functions take several milliseconds, so they are called without the mutex that render() needs.
 void UdpAudioStream::update_clock_() {
   int64_t shortest = INT64_MAX, offset = 0;
   for (int i = 0; i < 3; i++) {
@@ -147,19 +150,21 @@ void UdpAudioStream::update_clock_() {
   }
 
   const bool has_jumped = !this->has_clock_ || std::abs(offset - this->clock_offset_) > CLOCK_JUMP_US;
-  this->clock_offset_ = offset;
-  if (!has_jumped && this->clock_readings_++ % READINGS_PER_ACCESS_POINT_CHECK != 0)
-    return;
-
   wifi_ap_record_t record;
-  if (esp_wifi_sta_get_ap_info(&record) != ESP_OK)
-    return;
-  this->receiver_->set_rssi(record.rssi);
-  if (has_jumped || memcmp(record.bssid, this->access_point_, CLOCK_ID_SIZE) != 0) {
-    memcpy(this->access_point_, record.bssid, CLOCK_ID_SIZE);
-    this->receiver_->break_clock(record.bssid);
-    this->has_clock_ = true;
+  const bool has_record = (has_jumped || this->clock_readings_++ % READINGS_PER_ACCESS_POINT_CHECK == 0) &&
+                          esp_wifi_sta_get_ap_info(&record) == ESP_OK;
+
+  xSemaphoreTake(this->mutex_, portMAX_DELAY);
+  this->clock_offset_ = offset;
+  if (has_record) {
+    this->receiver_->set_rssi(record.rssi);
+    if (has_jumped || memcmp(record.bssid, this->access_point_, CLOCK_ID_SIZE) != 0) {
+      memcpy(this->access_point_, record.bssid, CLOCK_ID_SIZE);
+      this->receiver_->break_clock(record.bssid);
+      this->has_clock_ = true;
+    }
   }
+  xSemaphoreGive(this->mutex_);
 }
 
 }  // namespace esphome::udp_audio_stream

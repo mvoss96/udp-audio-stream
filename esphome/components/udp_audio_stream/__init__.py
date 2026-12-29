@@ -1,8 +1,8 @@
 from esphome import pins
 import esphome.codegen as cg
-from esphome.components import esp32, socket
+from esphome.components import esp32, psram, socket
 import esphome.config_validation as cv
-from esphome.const import CONF_ID, CONF_PLATFORM
+from esphome.const import CONF_ID, CONF_PLATFORM, CONF_TASK_STACK_IN_PSRAM
 import esphome.final_validate as fv
 
 DEPENDENCIES = ["esp32", "wifi"]
@@ -44,6 +44,7 @@ CONFIG_SCHEMA = cv.All(
             cv.Optional(CONF_OUTPUTS, default=2): cv.int_range(1, 2),
             cv.Optional(CONF_MAX_VOLUME, default="100%"): cv.percentage,
             cv.Optional(CONF_CODE): cv.sensitive(validate_code),
+            cv.Optional(CONF_TASK_STACK_IN_PSRAM): psram.validate_task_stack_in_psram,
         }
     ).extend(cv.COMPONENT_SCHEMA),
     socket.consume_sockets(1, "udp_audio_stream", socket.SocketType.UDP),
@@ -76,3 +77,6 @@ async def to_code(config):
     cg.add(var.set_max_volume(round(config[CONF_MAX_VOLUME] * 65536)))
     if CONF_CODE in config:
         cg.add(var.set_code(config[CONF_CODE]))
+    if config.get(CONF_TASK_STACK_IN_PSRAM):
+        cg.add(var.set_task_stack_in_psram(True))
+        psram.request_external_task_stack()

@@ -71,6 +71,7 @@ external_components:
 | `outputs` | `1` for a single speaker, `2` for stereo. Default `2` |
 | `max_volume` | how loud volume 100 % of the sender is. Default `100%` |
 | `code` | 16 characters, written like the codes of `uas-receive`. Without it everybody in the network can play |
+| `task_stack_in_psram` | saves 8 KB of internal memory. Default `false` |
 
 - The clock is the one of the Wi-Fi access point, so all speakers at the same access point play in step.
 - `power_save_mode: none` is needed. Otherwise the chip sleeps between packets and they arrive late.
@@ -101,9 +102,9 @@ media_player:
 - A sender that starts to play takes the player over from the other source. Stopping the player, or playing something else
   on it, ends the session of the sender.
 - The volume of the player and the one of the sender both apply.
-- ESPHome's I2S speaker holds 50 ms of sound and takes the next 10 ms at once. The receiver therefore asks for the sound 70 ms
+- ESPHome's I2S speaker holds 50 ms of sound and takes the next 10 ms at once. The receiver therefore asks for the sound 68 ms
   before playback instead of 8 ms, and the delay is longer by that much.
-- The sound buffer of 31 KB is kept in PSRAM if there is any.
+- The sound buffer of 31 KB is kept in PSRAM if there is any. `task_stack_in_psram: true` moves another 8 KB there.
 
 Tested on the ESP32-C5, ESP32, ESP32-C3 and ESP32-S3, so far without an amplifier or converter: the gaps come from the
 reports of the receivers, and nobody has listened to the output yet. With encrypted stereo about 80 % of the processor of

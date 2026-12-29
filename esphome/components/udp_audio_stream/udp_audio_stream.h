@@ -7,6 +7,7 @@
 #include <freertos/semphr.h>
 
 #include "esphome/core/component.h"
+#include "esphome/core/static_task.h"
 #include "output.h"
 #include "receiver.h"
 
@@ -24,6 +25,7 @@ class UdpAudioStream : public Component {
   void set_outputs(int outputs) { this->outputs_ = outputs; }
   void set_max_volume(uint32_t max_volume) { this->max_volume_ = max_volume; }
   void set_code(const std::string &code) { this->code_ = code; }
+  void set_task_stack_in_psram(bool task_stack_in_psram) { this->task_stack_in_psram_ = task_stack_in_psram; }
 
   int get_outputs() const { return this->outputs_; }
   /// Whether a sender plays. Can be called on any task, like the two functions below.
@@ -42,7 +44,9 @@ class UdpAudioStream : public Component {
   int outputs_;
   uint32_t max_volume_;
   std::string code_;
+  bool task_stack_in_psram_{false};
 
+  StaticTask task_;
   int socket_{-1};
   Receiver *receiver_;
   std::atomic<bool> is_open_{false};
