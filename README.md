@@ -33,6 +33,9 @@ uas-send music.wav "Desk left=left" "Desk right=right" --volume 0.5
 The source must be a WAV file with 48 kHz and 16 bit. After the `=` stands what a receiver plays: `stereo`, `mono`,
 `left`, `right` or the number of a channel in the file. End a receiver with Ctrl+C.
 
+The sender finds the shortest delay that the network allows and makes it a little longer after problems. `--delay 60`
+uses a fixed one of 60 ms.
+
 With `--code` at the end, a receiver makes up a code and prints it. The sender needs it to play there:
 
 ```
@@ -80,7 +83,7 @@ the sender on a network cable, a delay of 40 ms had no gaps in 55 s on 5 GHz. On
 | `playout.py` | buffer, drift correction and fades of the receiver |
 | `sender.py` | connections, schedule and channels of the sender |
 | `microphone.py` | buffer of the sender for a receiver's microphone |
-| `schedule.py` | how a schedule follows the measured arrivals, for both directions |
+| `schedule.py` | how a schedule follows the measured arrivals, for both directions, and the adaptive delay |
 | `security.py` | codes, keys, tags and encryption |
 | `discovery.py` | mDNS |
 | `receive.py`, `send.py` | the two programs with their sockets |

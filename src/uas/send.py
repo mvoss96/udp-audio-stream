@@ -137,10 +137,12 @@ def main() -> None:
         help="WAV file for the sound of a receiver's microphone; may be repeated",
     )
     parser.add_argument("--volume", type=float, default=0.25, help="factor from 0 to 1")
-    parser.add_argument("--delay", type=int, default=40, help="delay in milliseconds, 20 to 150")
+    parser.add_argument(
+        "--delay", type=int, help="delay in milliseconds, 20 to 150; without it, the shortest the network allows"
+    )
     parser.add_argument("--address", help="own IPv4 address, for computers with several network adapters")
     args = parser.parse_args()
-    if not 0 <= args.volume <= 1 or not 20 <= args.delay <= 150:
+    if not 0 <= args.volume <= 1 or args.delay is not None and not 20 <= args.delay <= 150:
         parser.error("volume or delay is out of range")
 
     found = find(args.address or local_address())
@@ -158,7 +160,7 @@ def main() -> None:
     codes = dict(entry.rpartition("=")[::2] for entry in args.code)
     recordings = {name: create_wav(file, 1) for name, _, file in (entry.partition("=") for entry in args.microphone)}
     samples = read_wav(args.file)
-    sender = Sender(samples.shape[1], args.delay * 1000)
+    sender = Sender(samples.shape[1], None if args.delay is None else args.delay * 1000)
     links = []
     for argument in args.receivers:
         target, _, part = argument.partition("=")
@@ -187,6 +189,7 @@ def main() -> None:
         status = link.connection.status
         counts = f"{status.gaps} gaps, {status.packets_late} late packets" if status else "no report"
         print(f"{link.name}: {link.connection.reason}, {counts}")
+    print(f"delay {sender.delay_us / 1000:.0f} ms")
 
 
 if __name__ == "__main__":

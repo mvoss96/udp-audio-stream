@@ -15,6 +15,7 @@ from .microphone import Microphone
 from .packets import (
     NO_CLOCK,
     NO_ECHO,
+    NO_MARGIN,
     NONCE_SIZE,
     PACKET_FRAMES,
     Accept,
@@ -29,7 +30,7 @@ from .packets import (
     parse,
     parse_foreign,
 )
-from .schedule import follow
+from .schedule import AdaptiveDelay, follow
 from .security import derive_keys, read_code, seal, unseal
 
 OPEN_PAUSE_US = 100_000
@@ -104,6 +105,8 @@ class Connection:
         self._last_status: int | None = None
         self._arrivals: deque[int] = deque(maxlen=ARRIVAL_WINDOW)
         self._is_clock_new = False
+        self._start: int | None = None
+        self._latest_arrival: int | None = None
         self.state = ConnectionState.OPENING
         self.reason = ""
         self.status: Status | None = None
@@ -122,6 +125,14 @@ class Connection:
     def is_measuring(self) -> bool:
         """Whether the receiver changed its clock and has not reported enough arrivals since."""
         return self._is_clock_new and self.fastest_arrival is None
+
+    def take_latest_arrival(self) -> int | None:
+        """Return what `fastest_arrival` tells for the slowest packet of the newest STATUS, once for every STATUS.
+
+        The time that the receiver needs before its output is included.
+        """
+        arrival, self._latest_arrival = self._latest_arrival, None
+        return arrival
 
     def set_output(self, part: str, volume: float) -> None:
         """Change what the receiver plays, with a ramp over the next packet."""
@@ -179,6 +190,7 @@ class Connection:
         """Send one packet. `samples` holds 240 frames with all channels of the source."""
         if self._last_status is None:
             self._last_status = now
+        self._start = play_time - frame_time(frame) if play_time else None
 
         mixed = samples @ self._next_mix
         if self._mix is not self._next_mix:
@@ -222,6 +234,8 @@ class Connection:
             self._arrivals.clear()
         if message.echo_frame != NO_ECHO:
             self._arrivals.append(message.echo_rx_time - frame_time(message.echo_frame))
+        if message.min_margin_us != NO_MARGIN and self._start is not None:
+            self._latest_arrival = self._start - message.min_margin_us
 
     def _on_mic(self, message: Mic, now: int) -> None:
         if self.microphone and message.frame % PACKET_FRAMES == 0 and (clear := unseal(self._receiver_key, message)):
@@ -236,15 +250,21 @@ class Connection:
 class Sender:
     """Numbers the frames of one sound and decides when each of them is played.
 
-    delay_us is the time between the arrival of the fastest packets and their playback.
+    delay_us is the time between the arrival of the fastest packets and their playback. None adapts it to the network.
     """
 
-    def __init__(self, inputs: int = 2, delay_us: int = 40_000):
+    def __init__(self, inputs: int = 2, delay_us: int | None = 40_000):
         self._inputs = inputs
-        self.delay_us = delay_us
+        self._adaptive_delay = AdaptiveDelay() if delay_us is None else None
+        self._delay_us = delay_us
         self.connections: list[Connection] = []
         self._frame = 0
-        self._starts: dict[object, float] = {}
+        self._bases: dict[object, float] = {}
+
+    @property
+    def delay_us(self) -> int:
+        """The delay in use, the same for all receivers."""
+        return self._delay_us if self._adaptive_delay is None else round(self._adaptive_delay.value)
 
     def connect(
         self,
@@ -273,10 +293,13 @@ class Sender:
         """Send the next 240 frames, one column per source channel. Call it as soon as the frames exist."""
         streaming = [c for c in self.connections if c.state is ConnectionState.STREAMING]
         self._update_schedule(streaming)
+        self._update_delay(streaming, now)
         samples = samples.astype(np.float32)
         for connection in streaming:
-            start = self._starts.get(connection.clock_group)
-            play_time = 0 if start is None or connection.is_measuring else round(start) + frame_time(self._frame)
+            base = self._bases.get(connection.clock_group)
+            play_time = 0
+            if base is not None and not connection.is_measuring:
+                play_time = round(base) + self.delay_us + frame_time(self._frame)
             connection.send_audio(self._frame, play_time, samples, now)
         self._frame += PACKET_FRAMES
 
@@ -285,13 +308,21 @@ class Sender:
         self._frame += packets * PACKET_FRAMES
 
     def _update_schedule(self, streaming: list[Connection]) -> None:
-        """Set the play time of frame 0 for every clock group, from its receiver with the slowest path."""
+        """Set the arrival of frame 0 for every clock group, from its receiver with the slowest path."""
         slowest: dict[object, int] = {}
         for connection in streaming:
             if (arrival := connection.fastest_arrival) is not None:
                 group = connection.clock_group
                 slowest[group] = max(arrival, slowest.get(group, arrival))
 
-        self._starts = {
-            group: follow(self._starts.get(group), arrival + self.delay_us) for group, arrival in slowest.items()
-        }
+        self._bases = {group: follow(self._bases.get(group), arrival) for group, arrival in slowest.items()}
+
+    def _update_delay(self, streaming: list[Connection], now: int) -> None:
+        if self._adaptive_delay is None:
+            return
+        for connection in streaming:
+            arrival = connection.take_latest_arrival()
+            base = self._bases.get(connection.clock_group)
+            if arrival is not None and base is not None:
+                self._adaptive_delay.add(arrival - base, now)
+        self._adaptive_delay.move()

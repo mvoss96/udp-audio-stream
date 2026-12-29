@@ -125,10 +125,10 @@ def test_schedule_moves_slowly_or_jumps():
         return message.play_time - message.frame * 125 // 6
 
     assert start() == 50_000
-    sender.delay_us = 41_000
-    assert [start() for _ in range(4)] == [50_002, 50_005, 50_008, 50_010]
-    sender.delay_us = 80_000
-    assert start() == 90_000
+    peer.report(1, 4, 0, 9_000)
+    assert [start() for _ in range(4)] == [49_998, 49_995, 49_992, 49_990]
+    peer.report(1, 5, 0, 5_000)
+    assert start() == 45_000
 
 
 def test_new_clock_epoch_is_measured_before_it_is_used():

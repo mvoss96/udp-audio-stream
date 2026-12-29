@@ -264,8 +264,9 @@ How the sender finds `start` is up to it. The reference sender does this:
 1. Every `STATUS` yields `echo_rx_time` minus the frame time of `echo_frame`. The smallest of these values from the last
    5 s belongs to a packet that did not have to wait anywhere: the receiver's *fastest arrival*. A receiver counts as
    soon as it has delivered three values.
-2. The largest fastest arrival in a group, plus the chosen delay, is the wanted `start`.
-3. `start` follows it with at most 500 µs per second. If they are more than 2 ms apart, it jumps.
+2. The largest fastest arrival in a group is the wanted `base`. `base` follows it with at most 500 µs per second. If they
+   are more than 2 ms apart, it jumps.
+3. `start` is `base` plus the [delay](#65-delay).
 
 This follows the clock of the sound source without measuring the sender's clock or the way back. It requires that the
 sender sends every packet as soon as its frames exist.
@@ -284,6 +285,24 @@ packets and sends `play_time` 0 until three new values have arrived.
 
 Every group has its own `start`, computed from its own arrivals. Between two groups the difference of their shortest
 transit times remains as an error. The two speakers of a stereo pair should therefore use the same access point and band.
+
+### 6.5 Delay
+
+The delay is the time from the arrival of the fastest packets to playback. The sender uses the same delay for all
+receivers, otherwise they would not stay in step. It can be fixed, or the sender adapts it to the network. The receivers
+do not notice a difference: they follow the play times, as they do with a clock that runs wrong.
+
+The reference sender adapts it like this:
+
+1. It starts with 40 ms.
+2. Every `STATUS` with a `min_margin_us` tells the needed delay: the delay in use minus `min_margin_us`. It counts as at
+   most 5 ms more than the delay in use, so that a single long stall changes little.
+3. The largest needed delay of all receivers from the last 30 s, plus 5 ms, is the wanted delay, within 15 to 100 ms.
+4. The delay rises with 2 ms per second and falls with 0.5 ms per second. It does not start to fall for less than 3 ms.
+
+So it becomes up to 10 ms longer after a problem, more if the problem returns, and falls again after 30 s without one.
+It cannot prevent the first gap, because the report comes afterwards. While it moves, the sound is stretched or
+compressed by up to 0.2 %. For music without a picture a fixed, longer delay is therefore the better choice.
 
 ## 7. Playback
 
@@ -305,14 +324,14 @@ The reference receiver works in blocks of 120 frames:
 
 The sender does the same in the other direction, in its own clock. It needs no `STATUS` for this, because the packets
 arrive at the sender itself. The reference sender collects the arrivals of 60 packets (300 ms). From then on, the
-smallest arrival time minus frame time of the last 5 s plus the chosen delay is the wanted `start`. It follows this value
-as in [6.2](#62-schedule) and plays with the same buffer, drift correction and fades as the receiver.
+smallest arrival time minus frame time of the last 5 s plus a fixed delay is the wanted `start`. It follows this value
+as `base` in [6.2](#62-schedule) and plays with the same buffer, drift correction and fades as the receiver.
 
 ## 8. Network
 
 - **Volume** is applied by the sender to the samples, with a ramp over one packet. A receiver should have a configured
   limit that no sender can exceed. A sender should start quietly with a receiver it has not used before.
-- **Delay:** the time from the arrival of the fastest packets to playback. 20 to 150 ms are useful, 40 ms is the default.
+- **Delay:** fixed values from 20 to 150 ms are useful, see [6.5](#65-delay).
 - **Priority:** both sides should mark their packets as voice, for example with DSCP 56. Access points are free to ignore it.
 - **Load:** 200 packets per second and receiver, 0.84 Mbit/s for one channel and 1.6 Mbit/s for two. A
   microphone adds the same as one channel. Multicast is not used
