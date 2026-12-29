@@ -56,7 +56,14 @@ uas-send music.wav Headset --code Headset=K7QF-0112-3456-789A --microphone Heads
 ## Speaker with an ESP32
 
 `esphome/components/udp_audio_stream` turns an ESP32 with an I2S amplifier or converter into a receiver.
-[`esphome/example.yaml`](esphome/example.yaml) is a complete configuration.
+[`esphome/example.yaml`](esphome/example.yaml) is a complete configuration. It takes the component from the folder next to
+it. In a configuration of your own, load it from GitHub:
+
+```yaml
+external_components:
+  - source: github://mvoss96/udp-audio-stream
+    components: [udp_audio_stream]
+```
 
 | Option | Meaning |
 | --- | --- |
