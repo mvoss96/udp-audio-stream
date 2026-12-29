@@ -5,7 +5,7 @@ description = "Real-time audio over Wi-Fi: protocol, reference sender and refere
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.11"
-dependencies = ["numpy", "zeroconf"]
+dependencies = ["cryptography", "numpy", "zeroconf"]
 
 [project.scripts]
 uas-receive = "uas.receive:main"

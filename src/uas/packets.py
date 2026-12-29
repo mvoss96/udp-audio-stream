@@ -12,6 +12,10 @@ SAMPLE_RATE = 48000
 PACKET_FRAMES = 240
 PACKET_US = 5000
 
+NONCE_SIZE = 16
+TAG_SIZE = 16
+NO_TAG = bytes(TAG_SIZE)
+
 NO_CLOCK = bytes(6)
 NO_ECHO = 2**64 - 1
 NO_MARGIN = 2**31 - 1
@@ -25,7 +29,6 @@ class RejectReason(IntEnum):
 class CloseReason(IntEnum):
     STOPPED = 1
     TAKEN_OVER = 2
-    NO_SESSION = 3
 
 
 class State(IntEnum):
@@ -51,9 +54,9 @@ class Message:
 @dataclass(frozen=True)
 class Open(Message):
     TYPE = 1
-    LAYOUT = struct.Struct("<2sBB IIHBB 8x")
+    LAYOUT = struct.Struct("<2sBB 16sIHBB 40x")
 
-    nonce: int
+    nonce: bytes
     sample_rate: int = SAMPLE_RATE
     packet_frames: int = PACKET_FRAMES
     channels: int = 1
@@ -63,37 +66,49 @@ class Open(Message):
 @dataclass(frozen=True)
 class Accept(Message):
     TYPE = 2
-    LAYOUT = struct.Struct("<2sBB IIH6sB 3x")
+    LAYOUT = struct.Struct("<2sBB 16s16sIH6sBB 2x 16s")
 
-    nonce: int
+    nonce: bytes
+    receiver_nonce: bytes
     session: int
     clock_epoch: int
     clock_id: bytes
     outputs: int
+    needs_code: int
+    tag: bytes = NO_TAG
+
+    @property
+    def counter(self) -> int:
+        return 0
 
 
 @dataclass(frozen=True)
 class Reject(Message):
     TYPE = 3
-    LAYOUT = struct.Struct("<2sBB IB 3x")
+    LAYOUT = struct.Struct("<2sBB 16sB 3x")
 
-    nonce: int
+    nonce: bytes
     reason: int
 
 
 @dataclass(frozen=True)
 class Close(Message):
     TYPE = 4
-    LAYOUT = struct.Struct("<2sBB IB 3x")
+    LAYOUT = struct.Struct("<2sBB IB 3x 16s")
 
     session: int
     reason: int
+    tag: bytes = NO_TAG
+
+    @property
+    def counter(self) -> int:
+        return self.reason
 
 
 @dataclass(frozen=True)
 class Audio(Message):
     TYPE = 5
-    LAYOUT = struct.Struct("<2sBB IQqHB 5x")
+    LAYOUT = struct.Struct("<2sBB IQqHB 5x 16s")
 
     session: int
     frame: int
@@ -101,10 +116,23 @@ class Audio(Message):
     clock_epoch: int
     channels: int
     samples: bytes
+    tag: bytes = NO_TAG
+
+    @property
+    def counter(self) -> int:
+        return self.frame
 
     def pack(self) -> bytes:
         header = self.LAYOUT.pack(
-            MAGIC, VERSION, self.TYPE, self.session, self.frame, self.play_time, self.clock_epoch, self.channels
+            MAGIC,
+            VERSION,
+            self.TYPE,
+            self.session,
+            self.frame,
+            self.play_time,
+            self.clock_epoch,
+            self.channels,
+            self.tag,
         )
         return header + self.samples
 
@@ -112,7 +140,7 @@ class Audio(Message):
 @dataclass(frozen=True)
 class Status(Message):
     TYPE = 6
-    LAYOUT = struct.Struct("<2sBB IH6sQqIIIIihbB")
+    LAYOUT = struct.Struct("<2sBB IH6sQqIIIIihbBI 4x 16s")
 
     session: int
     clock_epoch: int
@@ -127,6 +155,12 @@ class Status(Message):
     rate_ppm: int
     rssi_dbm: int
     state: int
+    number: int
+    tag: bytes = NO_TAG
+
+    @property
+    def counter(self) -> int:
+        return self.number
 
 
 _FIXED_SIZE = {message.TYPE: message for message in (Open, Accept, Reject, Close, Status)}
@@ -140,8 +174,8 @@ def parse(data: bytes) -> Message | None:
     if data[3] == Audio.TYPE:
         if len(data) < Audio.LAYOUT.size:
             return None
-        fields = Audio.LAYOUT.unpack_from(data)[3:]
-        audio = Audio(*fields, samples=data[Audio.LAYOUT.size :])
+        *fields, tag = Audio.LAYOUT.unpack_from(data)[3:]
+        audio = Audio(*fields, samples=data[Audio.LAYOUT.size :], tag=tag)
         size_is_right = len(audio.samples) == PACKET_FRAMES * 2 * audio.channels
         return audio if size_is_right and audio.channels in (1, 2) else None
 
@@ -151,8 +185,8 @@ def parse(data: bytes) -> Message | None:
     return message(*message.LAYOUT.unpack(data)[3:])
 
 
-def parse_foreign(data: bytes, message_type: int) -> tuple[int, int] | None:
+def parse_foreign(data: bytes, message_type: int) -> tuple[int, bytes] | None:
     """Return version and nonce of an OPEN or REJECT of another protocol version, else None."""
-    if len(data) < 12 or data[:2] != MAGIC or data[2] == VERSION or data[3] != message_type:
+    if len(data) < 4 + NONCE_SIZE or data[:2] != MAGIC or data[2] == VERSION or data[3] != message_type:
         return None
-    return data[2], int.from_bytes(data[4:8], "little")
+    return data[2], data[4 : 4 + NONCE_SIZE]

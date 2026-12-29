@@ -3,6 +3,7 @@
 import random
 
 from simulation import OUTPUT_LEAD_US, RAMP_US, Box, Network
+from uas.security import new_code
 from uas.sender import ConnectionState, Sender
 
 ROUTER = b"router"
@@ -29,8 +30,8 @@ def spread(network: Network, start: int, end: int) -> int:
 
 def test_two_receivers_with_a_shared_clock_play_together():
     network = Network(Sender(1), jitter(1))
-    for _ in range(2):
-        network.add(ROUTER, clock_offset=123_456_789)
+    for code in (None, new_code()):
+        network.add(ROUTER, clock_offset=123_456_789, code=code)
     network.run(10_000_000)
     assert [box.connection.status.gaps for box in network.boxes] == [0, 0]
     assert spread(network, 1_000_000, 10_000_000) <= 42
@@ -51,6 +52,16 @@ def test_receiver_clock_that_runs_wrong_is_followed():
         network.run(30_000_000)
         assert box.connection.status.gaps == 0
         assert box.connection.status.packets_late == 0
+
+
+def test_stopping_ends_a_protected_session_at_once():
+    network = Network(Sender(1))
+    box = network.add(code=new_code())
+    network.run(1_000_000)
+    assert box.receiver.is_open
+    box.connection.close(network.time)
+    network.run(1_020_000)
+    assert not box.receiver.is_open
 
 
 def test_receiver_joins_a_running_group_at_once():

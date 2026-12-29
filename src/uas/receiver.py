@@ -4,16 +4,18 @@ The class knows neither sockets nor clocks. The caller hands in every packet tog
 runs over a real network and in tests.
 """
 
-import random
+import secrets
 from collections.abc import Callable
 from dataclasses import dataclass
 
 import numpy as np
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from .packets import (
     NO_CLOCK,
     NO_ECHO,
     NO_MARGIN,
+    NONCE_SIZE,
     PACKET_FRAMES,
     PACKET_US,
     SAMPLE_RATE,
@@ -31,12 +33,11 @@ from .packets import (
     parse_foreign,
 )
 from .playout import RING_PACKETS, Playout
+from .security import derive_keys, read_code, seal, unseal
 
 STATUS_US = 100_000
 SESSION_TIMEOUT_US = 5_000_000
-DISPLACED_US = 5_000_000
 SOUND_TIMEOUT_US = 500_000
-NO_SESSION_PAUSE_US = 1_000_000
 MAX_LATE_US = 1_000_000
 MAX_AHEAD_US = RING_PACKETS * PACKET_US
 CLOSE_REPEATS = 3
@@ -47,13 +48,17 @@ Address = tuple[str, int]
 
 @dataclass
 class Session:
-    """What the receiver knows about its current sender."""
+    """What the receiver knows about one sender. The keys are None when the receiver has no code."""
 
     address: Address
-    nonce: int
+    nonce: bytes
     session: int
     channels: int
     last_valid: int
+    sender_key: AESGCM | None = None
+    receiver_key: AESGCM | None = None
+    accept: bytes = b""
+    status_number: int = 0
     next_status: int | None = None
     last_playable: int | None = None
     packets_received: int = 0
@@ -65,7 +70,8 @@ class Session:
 class Receiver:
     """Session rules and playback. All times are in the receiver's own clock, in microseconds.
 
-    clock_id names the clock when other receivers read the same one; None means the clock is not ready yet.
+    clock_id names the clock when other receivers read the same one; None means the clock is not ready yet. With a code,
+    only senders that know it can play.
     """
 
     def __init__(
@@ -74,6 +80,7 @@ class Receiver:
         outputs: int = 2,
         clock_id: bytes | None = NO_CLOCK,
         max_gain: float = 1.0,
+        code: str | None = None,
     ):
         self._send = send
         self._outputs = outputs
@@ -81,10 +88,10 @@ class Receiver:
         self._clock_epoch = 1
         self._max_gain = max_gain
         self._playout = Playout(outputs)
+        self._code = read_code(code) if code is not None else None
         self._session: Session | None = None
-        self._displaced: tuple[Address, int, int] | None = None
+        self._pending: Session | None = None
         self._closes: list[tuple[int, bytes, Address]] = []
-        self._next_no_session = 0
         self._output_lead = 0
 
     @property
@@ -99,12 +106,11 @@ class Receiver:
 
         match parse(data):
             case Open() as message:
-                self._on_open(message, address, now)
+                self._on_open(message, data, address, now)
             case Audio() as message:
                 self._on_audio(message, address, now)
             case Close() as message:
-                if self._belongs_to_session(message.session, address):
-                    self._end_session()
+                self._on_close(message, address)
 
     def tick(self, now: int) -> None:
         """Send what is due and end a session whose sender is gone. Call it every few milliseconds."""
@@ -112,6 +118,9 @@ class Receiver:
         self._closes = [close for close in self._closes if close[0] > now]
         for _, data, address in due:
             self._send(data, address)
+
+        if self._pending and now - self._pending.last_valid > SESSION_TIMEOUT_US:
+            self._pending = None
 
         session = self._session
         if session is None:
@@ -138,10 +147,14 @@ class Receiver:
         if self._session:
             self._session.echo = None
 
-    def _belongs_to_session(self, number: int, address: Address) -> bool:
-        return self._session is not None and self._session.session == number and self._session.address == address
+    def _find(self, number: int, address: Address) -> Session | None:
+        """Return the running or the pending session with this number and sender."""
+        for session in (self._session, self._pending):
+            if session and (session.session, session.address) == (number, address):
+                return session
+        return None
 
-    def _on_open(self, message: Open, address: Address, now: int) -> None:
+    def _on_open(self, message: Open, data: bytes, address: Address, now: int) -> None:
         if self._clock_id is None:
             return
 
@@ -150,32 +163,55 @@ class Receiver:
             self._send(Reject(message.nonce, RejectReason.FORMAT).pack(), address)
             return
 
-        # A late repetition by the sender that was just replaced must not win the receiver back
-        if self._displaced and self._displaced[:2] == (address, message.nonce) and now < self._displaced[2]:
+        for session in (self._session, self._pending):
+            if session and (session.address, session.nonce) == (address, message.nonce):
+                self._send(session.accept, address)
+                return
+
+        session = Session(address, message.nonce, 1 + secrets.randbelow(2**32 - 1), message.channels, now)
+        receiver_nonce = secrets.token_bytes(NONCE_SIZE)
+        if self._code is not None:
+            session.sender_key, session.receiver_key = derive_keys(self._code, message.nonce, receiver_nonce)
+        accept = Accept(
+            nonce=message.nonce,
+            receiver_nonce=receiver_nonce,
+            session=session.session,
+            clock_epoch=self._clock_epoch,
+            clock_id=self._clock_id,
+            outputs=self._outputs,
+            needs_code=int(self._code is not None),
+        )
+        session.accept = seal(session.receiver_key, accept, context=data).pack()
+        self._pending = session
+        self._send(session.accept, address)
+
+    def _on_close(self, message: Close, address: Address) -> None:
+        session = self._find(message.session, address)
+        if session is None or unseal(session.sender_key, message) is None:
             return
+        if session is self._pending:
+            self._pending = None
+        else:
+            self._end_session()
 
-        old = self._session
-        if old is None or (old.address, old.nonce) != (address, message.nonce):
-            if old is not None:
-                self._displaced = (old.address, old.nonce, now + DISPLACED_US)
-                close = Close(old.session, CloseReason.TAKEN_OVER).pack()
-                self._closes += [(now + i * CLOSE_PAUSE_US, close, old.address) for i in range(CLOSE_REPEATS)]
-            self._session = Session(address, message.nonce, random.randrange(1, 2**32), message.channels, now)
-            self._playout.start()
-
-        accept = Accept(message.nonce, self._session.session, self._clock_epoch, self._clock_id, self._outputs)
-        self._send(accept.pack(), address)
+    def _start(self, session: Session, now: int) -> None:
+        """Make the pending session the running one. Its first audio proved that the sender got the ACCEPT."""
+        if old := self._session:
+            close = seal(old.receiver_key, Close(old.session, CloseReason.TAKEN_OVER)).pack()
+            self._closes += [(now + i * CLOSE_PAUSE_US, close, old.address) for i in range(CLOSE_REPEATS)]
+        self._session = session
+        self._pending = None
+        self._playout.start()
 
     def _on_audio(self, message: Audio, address: Address, now: int) -> None:
-        if not self._belongs_to_session(message.session, address):
-            if (self._session is None or self._session.session != message.session) and now >= self._next_no_session:
-                self._next_no_session = now + NO_SESSION_PAUSE_US
-                self._send(Close(message.session, CloseReason.NO_SESSION).pack(), address)
+        session = self._find(message.session, address)
+        if session is None or message.channels != session.channels or message.frame % PACKET_FRAMES != 0:
             return
-
-        session = self._session
-        if message.channels != session.channels or message.frame % PACKET_FRAMES != 0:
+        message = unseal(session.sender_key, message)
+        if message is None:
             return
+        if session is self._pending:
+            self._start(session, now)
 
         session.last_valid = now
         session.packets_received += 1
@@ -218,8 +254,10 @@ class Receiver:
             rate_ppm=self._playout.take_rate_ppm(),
             rssi_dbm=0,
             state=State.PLAYING if has_sound else State.OPEN,
+            number=session.status_number,
         )
-        self._send(status.pack(), session.address)
+        self._send(seal(session.receiver_key, status).pack(), session.address)
+        session.status_number += 1
         session.echo = None
         session.min_margin = NO_MARGIN
         session.next_status = max(session.next_status + STATUS_US, now)

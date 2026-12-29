@@ -60,7 +60,9 @@ class Network:
         self._frame = 0
         self._at(0, self._write)
 
-    def add(self, clock_id: bytes = bytes(6), clock_offset: int = 0, clock_ppm: float = 0, **options) -> Box:
+    def add(
+        self, clock_id: bytes = bytes(6), clock_offset: int = 0, clock_ppm: float = 0, code: str | None = None, **options
+    ) -> Box:
         number = len(self.boxes)
 
         def to_box(data: bytes) -> None:
@@ -71,8 +73,8 @@ class Network:
         def to_sender(data: bytes, address) -> None:
             self._at(self.time + 1000, lambda: box.connection.receive(data, self.time))
 
-        connection = self.sender.connect(to_box, self.time, **options)
-        box = Box(Receiver(to_sender, 1, clock_id), connection, clock_offset, clock_ppm)
+        connection = self.sender.connect(to_box, self.time, code=code, **options)
+        box = Box(Receiver(to_sender, 1, clock_id, code=code), connection, clock_offset, clock_ppm)
         self.boxes.append(box)
         self._at(self.time, lambda: self._render(box))
         return box

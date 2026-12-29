@@ -1,4 +1,5 @@
 import random
+from dataclasses import replace
 
 import numpy as np
 import pytest
@@ -19,9 +20,14 @@ from uas.packets import (
     parse,
 )
 from uas.receiver import Receiver
+from uas.security import derive_keys, new_code, read_code, seal, unseal
 
 A = ("192.0.2.1", 1000)
 B = ("192.0.2.2", 2000)
+
+
+def nonce(number: int) -> bytes:
+    return number.to_bytes(16, "little")
 
 
 class Bench:
@@ -43,9 +49,14 @@ class Bench:
         sent, self.sent = self.sent, []
         return sent
 
-    def open(self, address=A, nonce=1, now=0, channels=1) -> int:
-        answers = self.give(Open(nonce, channels=channels), address, now)
+    def open(self, address=A, number=1, now=0, channels=1) -> int:
+        answers = self.give(Open(nonce(number), channels=channels), address, now)
         return next(m.session for m, to in answers if isinstance(m, Accept) and to == address)
+
+    def start(self, address=A, number=1, now=0) -> int:
+        session = self.open(address, number, now)
+        self.give(audio(session), address, now)
+        return session
 
 
 def audio(session, number=0, play_time=0, epoch=1, channels=1):
@@ -54,69 +65,78 @@ def audio(session, number=0, play_time=0, epoch=1, channels=1):
 
 def test_accepts_and_confirms_a_repeated_open():
     bench = Bench(clock_id=b"abcdef")
-    [(first, _)] = bench.give(Open(7), A, 0)
-    [(second, _)] = bench.give(Open(7), A, 100_000)
+    [(first, _)] = bench.give(Open(nonce(7)), A, 0)
+    [(second, _)] = bench.give(Open(nonce(7)), A, 100_000)
     assert first == second
-    assert (first.nonce, first.clock_id, first.outputs) == (7, b"abcdef", 2)
+    assert (first.nonce, first.clock_id, first.outputs, first.needs_code) == (nonce(7), b"abcdef", 2, 0)
     assert first.session != 0
 
 
 def test_rejects_other_versions_and_formats():
     bench = Bench(outputs=1)
-    foreign = b"UA\x02\x01" + Open(7).pack()[4:]
-    assert bench.give(foreign, A, 0) == [(Reject(7, RejectReason.VERSION), A)]
-    assert bench.give(foreign[:12], A, 0) == [(Reject(7, RejectReason.VERSION), A)]
-    for bad in (Open(7, channels=2), Open(7, channels=0), Open(7, 44100), Open(7, 48000, 480), Open(7, bits=24)):
-        assert bench.give(bad, A, 0) == [(Reject(7, RejectReason.FORMAT), A)]
-    assert not bench.receiver.is_open
+    foreign = b"UA\x02\x01" + Open(nonce(7)).pack()[4:]
+    assert bench.give(foreign, A, 0) == [(Reject(nonce(7), RejectReason.VERSION), A)]
+    assert bench.give(foreign[:20], A, 0) == [(Reject(nonce(7), RejectReason.VERSION), A)]
+    n = nonce(7)
+    for bad in (Open(n, channels=2), Open(n, channels=0), Open(n, 44100), Open(n, 48000, 480), Open(n, bits=24)):
+        assert bench.give(bad, A, 0) == [(Reject(n, RejectReason.FORMAT), A)]
 
 
 def test_no_answer_until_there_is_a_clock():
     bench = Bench(clock_id=None)
-    assert bench.give(Open(7), A, 0) == []
+    assert bench.give(Open(nonce(7)), A, 0) == []
     bench.receiver.break_clock(b"abcdef")
-    [(accept, _)] = bench.give(Open(7), A, 0)
+    [(accept, _)] = bench.give(Open(nonce(7)), A, 0)
     assert accept.clock_id == b"abcdef"
 
 
-def test_newest_sender_wins_and_the_loser_cannot_return_by_repetition():
+def test_new_sender_takes_over_with_its_first_audio():
     bench = Bench()
-    first = bench.open(A, 1)
+    first = bench.start(A, 1)
     second = bench.open(B, 2, now=10_000)
-    closes = [answer for now in range(10_000, 100_000, 5000) for answer in bench.tick(now)]
-    assert closes == [(Close(first, CloseReason.TAKEN_OVER), A)] * 3
-    assert bench.give(Open(1), A, 200_000) == []
-    assert bench.give(Open(3), A, 300_000)[0][0].session not in (first, second)
+    assert bench.tick(20_000) == []
+    bench.give(audio(first, 1), A, 20_000)
+    bench.give(audio(second), B, 30_000)
+    answers = [answer for now in range(30_000, 100_000, 5000) for answer in bench.tick(now)]
+    assert answers == [(Close(first, CloseReason.TAKEN_OVER), A)] * 3
+    bench.give(audio(first, 2), A, 110_000)
+    [(status, to)] = bench.tick(130_000)
+    assert (status.session, status.packets_received, to) == (second, 1, B)
+
+
+def test_late_repetition_of_an_open_does_not_win_the_receiver_back():
+    bench = Bench()
+    bench.start(A, 1)
+    second = bench.start(B, 2)
+    bench.tick(50_000)
+    bench.open(A, 1, now=60_000)
+    assert bench.tick(100_000)[0][0].session == second
 
 
 def test_forged_open_triggers_a_single_packet():
     bench = Bench()
-    assert len(bench.give(Open(1), A, 0)) == 1
+    session = bench.open()
     assert all(bench.tick(now) == [] for now in range(0, 7_000_000, 5000))
+    bench.give(audio(session), A, 7_000_000)
     assert not bench.receiver.is_open
-
-
-def test_unknown_session_is_reported_once_per_second():
-    bench = Bench()
-    answers = [a for now in range(0, 2_500_000, 5000) for a in bench.give(audio(99), A, now)]
-    assert answers == [(Close(99, CloseReason.NO_SESSION), A)] * 3
 
 
 def test_only_the_sender_of_the_session_counts():
     bench = Bench()
-    session = bench.open(A)
-    assert bench.give(audio(session), B, 0) == []
+    session = bench.start(A)
+    assert bench.give(audio(session, 1), B, 0) == []
+    assert bench.give(audio(session + 1, 1), A, 0) == []
     assert bench.give(Close(session, 1), B, 0) == []
     assert bench.give(Close(session + 1, 1), A, 0) == []
     assert bench.receiver.is_open
-    assert bench.tick(200_000) == []
+    assert bench.tick(100_000)[0][0].packets_received == 1
     bench.give(Close(session, 1), A, 0)
     assert not bench.receiver.is_open
 
 
 def test_session_ends_after_five_silent_seconds():
     bench = Bench()
-    session = bench.open()
+    session = bench.start()
     bench.give(audio(session), A, 1_000_000)
     bench.tick(6_000_000)
     assert bench.receiver.is_open
@@ -192,10 +212,104 @@ def test_one_channel_plays_on_both_outputs_within_the_gain_limit():
 
 def test_random_packets_do_no_harm():
     bench = Bench()
-    session = bench.open()
+    session = bench.start()
     generator = random.Random(1)
     for length in range(1501):
         body = generator.randbytes(length)
         for data in (body, b"UA\x01" + body, b"UA\x01\x05" + session.to_bytes(4, "little") + body):
             bench.give(data, A, length * 10)
     assert bench.receiver.is_open
+
+
+class CodeBench(Bench):
+    """A receiver with a code and a sender that knows it."""
+
+    def __init__(self):
+        self.code = new_code()
+        super().__init__(outputs=1, code=self.code)
+
+    def handshake(self, address=A, number=1, now=0):
+        message = Open(nonce(number))
+        [(accept, _)] = self.give(message, address, now)
+        keys = derive_keys(read_code(self.code), message.nonce, accept.receiver_nonce)
+        assert accept.needs_code and unseal(keys[1], accept, context=message.pack())
+        return accept.session, *keys
+
+
+def test_protected_sound_is_played():
+    bench = CodeBench()
+    session, from_sender, from_receiver = bench.handshake()
+    sound = np.full(PACKET_FRAMES, 1000, "<i2").tobytes()
+    for number in range(4):
+        packet = Audio(session, number * PACKET_FRAMES, 20_000 + number * PACKET_US, 1, 1, sound)
+        sealed = seal(from_sender, packet)
+        assert sealed.samples != sound
+        bench.give(sealed, A, 0)
+    blocks = [bench.receiver.render(20_000 + i * 2500, 15_000) for i in range(8)]
+    assert np.all(blocks[-1] == 1000)
+    statuses = [bench.tick(now)[0][0] for now in (100_000, 200_000)]
+    assert [status.number for status in statuses] == [0, 1]
+    assert all(unseal(from_receiver, status) for status in statuses)
+
+
+@pytest.mark.parametrize("attack", ["no code", "wrong code", "changed samples", "changed play time", "other direction"])
+def test_forged_audio_neither_plays_nor_takes_over(attack):
+    bench = CodeBench()
+    running, running_key, _ = bench.handshake(A, 1)
+    bench.give(seal(running_key, audio(running)), A, 0)
+    session, from_sender, from_receiver = bench.handshake(B, 2)
+    good = seal(from_sender, audio(session))
+    forged = {
+        "no code": audio(session),
+        "wrong code": seal(derive_keys(read_code(new_code()), nonce(2), nonce(3))[0], audio(session)),
+        "changed samples": replace(good, samples=b"\x01" + good.samples[1:]),
+        "changed play time": replace(good, play_time=1),
+        "other direction": seal(from_receiver, audio(session)),
+    }[attack]
+    bench.give(forged, B, 50_000)
+    assert bench.tick(100_000)[0][0].session == running
+    bench.give(good, B, 150_000)
+    assert Close.TYPE in [message.TYPE for message, _ in bench.tick(150_000)]
+
+
+def test_recorded_session_cannot_be_replayed():
+    bench = CodeBench()
+    session, from_sender, _ = bench.handshake()
+    recorded = seal(from_sender, audio(session))
+    bench.give(recorded, A, 0)
+    bench.give(seal(from_sender, Close(session, CloseReason.STOPPED)), A, 0)
+    assert not bench.receiver.is_open
+    again, *_ = bench.handshake(now=10_000)
+    bench.give(recorded, A, 20_000)
+    bench.give(replace(recorded, session=again), A, 20_000)
+    assert not bench.receiver.is_open
+
+
+def test_every_session_has_new_random_bytes():
+    bench = CodeBench()
+    accepts = [bench.give(Open(nonce(1)), address, 0)[0][0] for address in (A, B, A)]
+    assert len({accept.receiver_nonce for accept in accepts}) == 3
+
+
+def test_displaced_sender_gets_a_close_it_can_check():
+    bench = CodeBench()
+    first, first_key, first_receiver_key = bench.handshake(A, 1)
+    bench.give(seal(first_key, audio(first)), A, 0)
+    second, second_key, _ = bench.handshake(B, 2)
+    bench.give(seal(second_key, audio(second)), B, 0)
+    [(close, to)] = bench.tick(0)
+    assert (close.session, close.reason, to) == (first, CloseReason.TAKEN_OVER, A)
+    assert unseal(first_receiver_key, close)
+
+
+def test_forged_close_is_ignored():
+    bench = CodeBench()
+    session, from_sender, _ = bench.handshake()
+    bench.give(seal(from_sender, audio(session)), A, 0)
+    bench.give(Close(session, CloseReason.STOPPED), A, 0)
+    assert bench.receiver.is_open
+
+
+def test_empty_code_is_an_error():
+    with pytest.raises(ValueError):
+        Bench(code="")

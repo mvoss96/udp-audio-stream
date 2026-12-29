@@ -1,7 +1,10 @@
+from dataclasses import replace
+
 import numpy as np
 import pytest
 
 from uas.packets import PACKET_FRAMES, Accept, Close, CloseReason, Reject, RejectReason, Status, parse
+from uas.security import derive_keys, new_code, read_code, seal
 from uas.sender import ConnectionState, Sender, mix_matrix
 
 
@@ -19,10 +22,10 @@ class Peer:
     def accept(self, sender: Sender, session: int, clock_id: bytes = bytes(6)) -> None:
         sender.tick(0)
         [message] = self.take()
-        self.connection.receive(Accept(message.nonce, session, 1, clock_id, 2).pack(), 0)
+        self.connection.receive(Accept(message.nonce, bytes(16), session, 1, clock_id, 2, 0).pack(), 0)
 
     def report(self, session, received, frame, arrival, epoch=1, clock_id=bytes(6), now=0) -> None:
-        status = Status(session, epoch, clock_id, frame, arrival, received, 0, 0, 0, 0, 0, 0, 2)
+        status = Status(session, epoch, clock_id, frame, arrival, received, 0, 0, 0, 0, 0, 0, 2, received)
         self.connection.receive(status.pack(), now)
 
 
@@ -54,23 +57,20 @@ def test_reject_ends_the_connection(answer, reason):
     peer = Peer(sender)
     sender.tick(0)
     [message] = peer.take()
-    peer.connection.receive(answer(message.nonce ^ 1), 0)
+    peer.connection.receive(answer(bytes(16)), 0)
     assert peer.connection.state is ConnectionState.OPENING
     peer.connection.receive(answer(message.nonce), 0)
     assert reason in peer.connection.reason
 
 
-@pytest.mark.parametrize(
-    "code, reason", [(CloseReason.TAKEN_OVER, "another sender took over"), (CloseReason.NO_SESSION, "connection lost")]
-)
-def test_close_from_the_receiver(code, reason):
+def test_close_from_the_receiver():
     sender = Sender()
     peer = Peer(sender)
     peer.accept(sender, 5)
-    peer.connection.receive(Close(6, code).pack(), 0)
+    peer.connection.receive(Close(6, CloseReason.TAKEN_OVER).pack(), 0)
     assert peer.connection.state is ConnectionState.STREAMING
-    peer.connection.receive(Close(5, code).pack(), 0)
-    assert peer.connection.reason == reason
+    peer.connection.receive(Close(5, CloseReason.TAKEN_OVER).pack(), 0)
+    assert peer.connection.reason == "another sender took over"
 
 
 def test_missing_status_ends_the_connection():
@@ -206,3 +206,56 @@ def test_volume_changes_with_a_ramp():
     assert np.all(second == 10000)
     with pytest.raises(ValueError):
         peer.connection.set_output("stereo", 1)
+
+
+def answer_with_code(code: str, message, needs_code: int = 1) -> tuple[Accept, object]:
+    """Return the ACCEPT of a receiver with this code and its key."""
+    _, from_receiver = derive_keys(read_code(code), message.nonce, bytes(16))
+    accept = Accept(message.nonce, bytes(16), 5, 1, bytes(6), 2, needs_code)
+    return seal(from_receiver, accept, context=message.pack()), from_receiver
+
+
+@pytest.mark.parametrize(
+    "own, needs_code, reason",
+    [(None, 1, "the receiver needs a code"), ("same", 0, "the receiver has no code"), ("other", 1, "wrong code")],
+)
+def test_codes_that_do_not_fit(own, needs_code, reason):
+    code = new_code()
+    sender = Sender()
+    peer = Peer(sender, code={"same": code, "other": new_code()}.get(own))
+    sender.tick(0)
+    [message] = peer.take()
+    peer.connection.receive(answer_with_code(code, message, needs_code)[0].pack(), 0)
+    assert peer.connection.reason == reason
+    sender.write(silence(), 0)
+    assert peer.take() == []
+
+
+def test_changed_accept_is_not_trusted():
+    code = new_code()
+    sender = Sender()
+    peer = Peer(sender, code=code)
+    sender.tick(0)
+    [message] = peer.take()
+    accept, _ = answer_with_code(code, message)
+    peer.connection.receive(replace(accept, clock_epoch=2).pack(), 0)
+    assert peer.connection.state is ConnectionState.CLOSED
+
+
+def test_forged_messages_from_the_receiver_are_ignored():
+    code = new_code()
+    sender = Sender()
+    peer = Peer(sender, code=code)
+    sender.tick(0)
+    [message] = peer.take()
+    accept, key = answer_with_code(code, message)
+    peer.connection.receive(accept.pack(), 0)
+    status = Status(5, 1, bytes(6), 0, 1000, 1, 0, 0, 0, 0, 0, 0, 2, 0)
+    peer.connection.receive(Close(5, CloseReason.TAKEN_OVER).pack(), 0)
+    peer.connection.receive(status.pack(), 0)
+    assert peer.connection.state is ConnectionState.STREAMING
+    assert peer.connection.status is None
+    peer.connection.receive(seal(key, status).pack(), 0)
+    assert peer.connection.status.packets_received == 1
+    peer.connection.receive(seal(key, Close(5, CloseReason.TAKEN_OVER)).pack(), 0)
+    assert peer.connection.reason == "another sender took over"

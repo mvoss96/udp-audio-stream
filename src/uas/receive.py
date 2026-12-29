@@ -13,6 +13,7 @@ from .net import clock, local_address
 from .packets import SAMPLE_RATE
 from .playout import BLOCK_FRAMES, BLOCK_US, FADE_FRAMES
 from .receiver import Receiver
+from .security import new_code
 
 DEFAULT_PORT = 6990
 FADE_BLOCKS = FADE_FRAMES // BLOCK_FRAMES
@@ -59,24 +60,33 @@ def main() -> None:
     parser.add_argument("--max-gain", type=float, default=1.0, help="factor from 0 to 1 that limits the volume")
     parser.add_argument("--address", help="own IPv4 address, for computers with several network adapters")
     parser.add_argument("--once", action="store_true", help="exit when the first session ends")
+    parser.add_argument(
+        "--code", nargs="?", const="new", help="let only senders with this code play; without a value, make up a code"
+    )
     args = parser.parse_args()
+    code = new_code() if args.code == "new" else args.code
 
     address = args.address or local_address()
+
+    def send(data: bytes, to: tuple[str, int]) -> None:
+        try:
+            sock.sendto(data, to)
+        except OSError:
+            pass  # counts as a lost packet
+
+    try:
+        receiver = Receiver(send, args.outputs, max_gain=args.max_gain, code=code)
+    except ValueError as error:
+        parser.error(str(error))
+
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock, wave.open(args.file, "wb") as file:
         sock.bind((address, args.port))
         file.setnchannels(args.outputs)
         file.setsampwidth(2)
         file.setframerate(SAMPLE_RATE)
 
-        def send(data: bytes, to: tuple[str, int]) -> None:
-            try:
-                sock.sendto(data, to)
-            except OSError:
-                pass  # counts as a lost packet
-
-        receiver = Receiver(send, args.outputs, max_gain=args.max_gain)
-        with announce(args.name, address, args.port, args.outputs):
-            print(f"{args.name} is ready at {address}:{args.port}", flush=True)
+        with announce(args.name, address, args.port, args.outputs, code is not None):
+            print(f"{args.name} is ready at {address}:{args.port}" + (f", code {code}" if code else ""), flush=True)
             try:
                 run(sock, receiver, lambda block: file.writeframesraw(block.tobytes()), args.once)
             except KeyboardInterrupt:

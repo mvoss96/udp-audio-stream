@@ -2,7 +2,8 @@
 
 UDP Audio Stream (UAS) carries uncompressed audio from one sender to any number of receivers in a local network, with
 a delay well below 100 ms. Receivers that read the same clock play in step. A receiver can be a single speaker, one
-half of a stereo pair, a surround speaker or a headphone amplifier.
+half of a stereo pair, a surround speaker or a headphone amplifier. A receiver can require a code; then the sound is
+encrypted and only senders that know the code can play.
 
 **Status: draft.** The packet layouts can still change.
 
@@ -14,8 +15,8 @@ Contents: [Roles](#1-roles) · [Common rules](#2-common-rules) · [Discovery](#3
 
 | | Must | Is free to choose |
 | --- | --- | --- |
-| **Receiver** | announce itself, keep the session rules, name its clock, play every frame at its play time, report arrival times | hardware, operating system, Wi-Fi or cable, kind of audio output |
-| **Sender** | keep the session rules, send one packet per receiver every 5 ms, give all receivers of a clock group the same play time for the same frame, react to clock breaks | source of the sound, which receiver plays which channel, how it computes the play times, user interface |
+| **Receiver** | announce itself, keep the session rules, protect its messages if it has a code, name its clock, play every frame at its play time, report arrival times | hardware, operating system, Wi-Fi or cable, kind of audio output |
+| **Sender** | keep the session rules, use the code of a receiver that has one, send one packet per receiver every 5 ms, give all receivers of a clock group the same play time for the same frame, react to clock breaks | source of the sound, which receiver plays which channel, how it computes the play times, user interface |
 
 A receiver never learns whether its channel is left, right or a rear speaker. It only knows how many channels it gets.
 
@@ -36,7 +37,7 @@ A receiver never learns whether its channel is left, right or a rear speaker. It
 4. **Strict checks:** a message with the wrong magic, an unknown type or a length that does not match its type exactly
    is dropped without an answer. Padding is sent as 0 and not checked.
 5. **Versions:** both sides must have the same version. Every change of a layout raises it. Only the four header bytes,
-   the `nonce` at offset 4 of `OPEN` and `REJECT`, and the layout of `REJECT` stay the same in all versions.
+   the 16 bytes of `nonce` at offset 4 of `OPEN` and `REJECT`, and the layout of `REJECT` stay the same in all versions.
 6. **Audio format:** 48000 Hz, 16 bit signed, 240 frames (5 ms) per packet, one or two channels. A *frame* is one
    sample of every channel. The *frame time* of frame *n* is *n* × 1,000,000 / 48,000 µs, rounded down.
 7. **Times** are microseconds in the receiver's clock.
@@ -51,60 +52,69 @@ is the name to show to the user. The port is the one in the SRV record.
 | `id` | yes | `a1b2c3d4e5f6` | 12 hex digits, unique and permanent, for example the hardware address. Survives a change of name or address. |
 | `ver` | yes | `1` | protocol version |
 | `out` | yes | `2` | number of audio outputs, 1 or 2 |
+| `code` | yes | `1` | 1: the receiver needs a code. 0: it is open |
 | `model` | no | `Desk speaker` | model, for display |
 | `fw` | no | `0.1.0` | software version of the receiver, for display |
 
 A sender ignores receivers with a missing or unusable required key, and ignores unknown keys. It recognizes a receiver
-by `id`, not by name. State such as "is playing" is not announced, because mDNS answers can be cached for a long time.
+by `id`, not by name, and stores the code
+under this `id`. State such as "is playing" is not announced, because mDNS answers can be cached for a long time.
 A running session does not depend on discovery.
 
 ## 4. Messages
 
-### OPEN, sender to receiver, 24 bytes
+`tag` protects a message in a session with a code, see [Security](#9-security). In an open session it is sent as 0 and
+not checked.
+
+### OPEN, sender to receiver, 68 bytes
 
 | Offset | Type | Field | Meaning |
 | --- | --- | --- | --- |
 | 0 | | header | type 1 |
-| 4 | `uint32` | `nonce` | random number of this connection attempt |
-| 8 | `uint32` | `sample_rate` | 48000 |
-| 12 | `uint16` | `packet_frames` | 240 |
-| 14 | `uint8` | `channels` | 1 or 2, at most `out` of the receiver |
-| 15 | `uint8` | `bits` | 16 |
-| 16 | `uint8[8]` | padding | makes the message as long as its answer |
+| 4 | `uint8[16]` | `nonce` | random bytes of this connection attempt, from a cryptographic random generator |
+| 20 | `uint32` | `sample_rate` | 48000 |
+| 24 | `uint16` | `packet_frames` | 240 |
+| 26 | `uint8` | `channels` | 1 or 2, at most `out` of the receiver |
+| 27 | `uint8` | `bits` | 16 |
+| 28 | `uint8[40]` | padding | makes the message as long as its answer |
 
-### ACCEPT, receiver to sender, 24 bytes
+### ACCEPT, receiver to sender, 68 bytes
 
 | Offset | Type | Field | Meaning |
 | --- | --- | --- | --- |
 | 0 | | header | type 2 |
-| 4 | `uint32` | `nonce` | from `OPEN` |
-| 8 | `uint32` | `session` | random number of the receiver, never 0 |
-| 12 | `uint16` | `clock_epoch` | counter, raised at every break of the receiver's clock |
-| 14 | `uint8[6]` | `clock_id` | identifies the clock, see [6.1](#61-the-receivers-clock) |
-| 20 | `uint8` | `outputs` | number of audio outputs |
-| 21 | `uint8[3]` | padding | |
+| 4 | `uint8[16]` | `nonce` | from `OPEN` |
+| 20 | `uint8[16]` | `receiver_nonce` | random bytes of this session, from a cryptographic random generator |
+| 36 | `uint32` | `session` | random number of the receiver, never 0 |
+| 40 | `uint16` | `clock_epoch` | counter, raised at every break of the receiver's clock |
+| 42 | `uint8[6]` | `clock_id` | identifies the clock, see [6.1](#61-the-receivers-clock) |
+| 48 | `uint8` | `outputs` | number of audio outputs |
+| 49 | `uint8` | `needs_code` | 1: this session is protected with a code. 0: it is open |
+| 50 | `uint8[2]` | padding | |
+| 52 | `uint8[16]` | `tag` | |
 
-### REJECT, receiver to sender, 12 bytes
+### REJECT, receiver to sender, 24 bytes
 
 | Offset | Type | Field | Meaning |
 | --- | --- | --- | --- |
 | 0 | | header | type 3, `version` is the receiver's own |
-| 4 | `uint32` | `nonce` | from `OPEN` |
-| 8 | `uint8` | `reason` | 1 `VERSION`: other protocol version. 2 `FORMAT`: format or number of channels not possible |
-| 9 | `uint8[3]` | padding | |
+| 4 | `uint8[16]` | `nonce` | from `OPEN` |
+| 20 | `uint8` | `reason` | 1 `VERSION`: other protocol version. 2 `FORMAT`: format or number of channels not possible |
+| 21 | `uint8[3]` | padding | |
 
-### CLOSE, both directions, 12 bytes
+### CLOSE, both directions, 28 bytes
 
 | Offset | Type | Field | Meaning |
 | --- | --- | --- | --- |
 | 0 | | header | type 4 |
 | 4 | `uint32` | `session` | the session that ends |
-| 8 | `uint8` | `reason` | 1 `STOPPED`: the sender stops. 2 `TAKEN_OVER`: another sender uses the receiver now. 3 `NO_SESSION`: the receiver does not know this session |
+| 8 | `uint8` | `reason` | 1 `STOPPED`: the sender stops. 2 `TAKEN_OVER`: another sender uses the receiver now |
 | 9 | `uint8[3]` | padding | |
+| 12 | `uint8[16]` | `tag` | |
 
-`STOPPED` and `TAKEN_OVER` are sent three times, 20 ms apart, because nobody confirms them.
+It is sent three times, 20 ms apart, because nobody confirms it.
 
-### AUDIO, sender to receiver, 32 bytes + sound
+### AUDIO, sender to receiver, 48 bytes + sound
 
 | Offset | Type | Field | Meaning |
 | --- | --- | --- | --- |
@@ -115,9 +125,10 @@ A running session does not depend on discovery.
 | 24 | `uint16` | `clock_epoch` | the epoch that `play_time` belongs to: the last one that the receiver reported |
 | 26 | `uint8` | `channels` | as in `OPEN` |
 | 27 | `uint8[5]` | padding | |
-| 32 | `int16[]` | `samples` | 240 × `channels` values, channels alternating, left first |
+| 32 | `uint8[16]` | `tag` | |
+| 48 | `int16[]` | `samples` | 240 × `channels` values, channels alternating, left first. Encrypted in a session with a code |
 
-### STATUS, receiver to sender, 56 bytes
+### STATUS, receiver to sender, 80 bytes
 
 | Offset | Type | Field | Meaning |
 | --- | --- | --- | --- |
@@ -135,8 +146,12 @@ A running session does not depend on discovery.
 | 52 | `int16` | `rate_ppm` | how much the sound is being stretched (+) or compressed (−) |
 | 54 | `int8` | `rssi_dbm` | signal strength, 0: unknown |
 | 55 | `uint8` | `state` | 1 `OPEN`: no playable sound. 2 `PLAYING` |
+| 56 | `uint32` | `number` | 0 for the first `STATUS` of a session, then one more each time |
+| 60 | `uint8[4]` | padding | |
+| 64 | `uint8[16]` | `tag` | |
 
-The counters only rise, so a lost `STATUS` does no harm.
+The counters only rise, so a lost `STATUS` does no harm. The sender ignores a `STATUS` whose `number` is not higher than
+that of the last one: it was repeated or overtaken on the way.
 
 ## 5. Session
 
@@ -164,7 +179,7 @@ sequenceDiagram
 | `STATUS` | every 100 ms, from the first valid `AUDIO` to the end of the session | receiver |
 | session expires | 5 s without a valid packet from the sender | receiver |
 | receiver counts as lost | 5 s without `STATUS`, from the first `AUDIO` on | sender |
-| ignore the `nonce` of a displaced sender | 5 s | receiver |
+| pending session expires | 5 s without its first valid `AUDIO` | receiver |
 | `state` returns to `OPEN` | 500 ms without playable `AUDIO` | receiver |
 
 ### 5.1 Receiver
@@ -172,29 +187,31 @@ sequenceDiagram
 1. Without a valid clock, for example before the Wi-Fi is connected, the receiver does not answer `OPEN`.
 2. An `OPEN` of another version is answered with `REJECT(VERSION)`, if it has at least 12 bytes. An `OPEN` with an
    unsupported format is answered with `REJECT(FORMAT)`.
-3. Any other `OPEN` starts a session: a new random `session`, bound to the sender's address and port.
-4. A repeated `OPEN` with the address and `nonce` of the running session is answered with the same `ACCEPT` again.
-5. An `OPEN` from another address or with another `nonce` replaces the running session. The displaced sender gets
-   `CLOSE(TAKEN_OVER)`. Its `nonce` is ignored for 5 s, so that a late repetition cannot win the receiver back.
-6. `AUDIO` and `CLOSE` only count when `session`, address and port are those of the session. `AUDIO` with an unknown
-   `session` is answered with `CLOSE(NO_SESSION)`, at most once per second.
-7. `AUDIO` is *valid* when `channels` matches and `frame` is a multiple of 240. It is *playable* when, in addition,
-   `clock_epoch` is the current one, `play_time` is not 0 and lies between 1 s in the past and the length of the
+3. Any other `OPEN` creates a *pending* session: a new random `session` and `receiver_nonce`, bound to the sender's
+   address and port. There is one pending session at most; a new one replaces it. A running session plays on.
+4. A repeated `OPEN` with the address and `nonce` of the running or the pending session is answered with the same bytes
+   again.
+5. The first valid `AUDIO` of the pending session makes it the running one. If another session was running, its sender
+   gets `CLOSE(TAKEN_OVER)`. So the newest sender wins, but only after it has proved that it received the `ACCEPT` and,
+   with a code, that it knows the code.
+6. `AUDIO` and `CLOSE` only count when `session`, address and port are those of the running or the pending session and,
+   with a code, the `tag` is right. Everything else is dropped without an answer.
+7. `AUDIO` is *valid* when, in addition, `channels` matches and `frame` is a multiple of 240. It is *playable* when
+   also `clock_epoch` is the current one, `play_time` is not 0 and lies between 1 s in the past and the length of the
    receiver's buffer in the future.
 
 ### 5.2 Sender
 
 | State | Event | Reaction |
 | --- | --- | --- |
-| opening | `ACCEPT` with the own `nonce` | start sending `AUDIO` |
+| opening | `ACCEPT` with the own `nonce` | check the code as in [9.3](#93-checks-of-the-sender), then start sending `AUDIO` |
 | opening | `REJECT`, or 3 s without an answer | end |
 | streaming | `STATUS` | update measurement and schedule |
 | streaming | `CLOSE(TAKEN_OVER)` | end, without another attempt: otherwise two senders would fight |
-| streaming | `CLOSE(NO_SESSION)`, or 5 s without `STATUS` | end: connection lost |
+| streaming | 5 s without `STATUS` | end: connection lost |
 | streaming | the user stops | `CLOSE(STOPPED)` |
 
-The stream runs on during silence. A `STATUS` whose `packets_received` is lower than in the one before was overtaken on
-the way and is ignored.
+The stream runs on during silence. `frame` only rises within a session; no number is used for two different packets.
 
 ## 6. Clock and schedule
 
@@ -267,33 +284,104 @@ The reference receiver works in blocks of 120 frames:
   limit that no sender can exceed. A sender should start quietly with a receiver it has not used before.
 - **Delay:** the time from the arrival of the fastest packets to playback. 20 to 150 ms are useful, 40 ms is the default.
 - **Priority:** the sender should mark its packets as voice, for example with DSCP 56. Access points are free to ignore it.
-- **Load:** 200 packets per second and receiver, 0.8 Mbit/s for one channel and 1.6 Mbit/s for two. Multicast is not used
+- **Load:** 200 packets per second and receiver, 0.84 Mbit/s for one channel and 1.6 Mbit/s for two. Multicast is not used
   for sound, because Wi-Fi neither confirms nor repeats it.
 
 ## 9. Security
 
-Version 1 has neither encryption nor authentication. Everybody in the same network can use a receiver, and everybody who
-can read the network traffic can hear the sound. What limits misuse:
+A receiver either has a code or is open. With a code, all messages of a session are authenticated and the sound is
+encrypted. Without one, everybody in the same network can play on it, and everybody who can read the network traffic
+can hear the sound.
+
+### 9.1 Code
+
+A code has 16 characters from `0123456789ABCDEFGHJKMNPQRSTVWXYZ`, which is 80 bits. It is shown in groups of four, such as
+`K7QF-0112-3456-789A`. When a person types it, upper and lower case are the same, hyphens and spaces are ignored, `O`
+means `0`, and `I` and `L` mean `1`.
+
+The code must come from a cryptographic random generator, never from a person. Whoever records a connection can try codes
+against it at leisure; 80 random bits withstand that, a word or a short number does not.
+
+Every receiver has its own code. The user enters it once in the sender.
+
+### 9.2 Keys and tags
+
+Both sides derive two keys for every session with HKDF-SHA256:
+
+| HKDF input | Value |
+| --- | --- |
+| input key | the 16 characters of the code in ASCII, upper case, without hyphens |
+| salt | `nonce` of `OPEN`, then `receiver_nonce` of `ACCEPT`, 32 bytes |
+| info | `UDP Audio Stream 1` in ASCII |
+| output | 32 bytes: 16 for messages from the sender, then 16 for messages from the receiver |
+
+Each message with a `tag` is protected with AES-128-GCM and the key of its direction:
+
+| GCM input | Value |
+| --- | --- |
+| nonce, 12 bytes | `type` as `uint32`, then a counter as `uint64`, both little-endian |
+| counter | `AUDIO`: `frame`. `STATUS`: `number`. `CLOSE`: `reason`. `ACCEPT`: 0 |
+| additional data | all bytes before `tag`. For `ACCEPT`, the complete `OPEN` stands before them |
+| plaintext | `AUDIO`: the samples. All others: empty |
+| tag | 16 bytes, written to `tag` |
+
+Two different messages must never use the same key and nonce, because that breaks GCM. The rules for repeated `OPEN` (same
+bytes again), `frame` and `number` ensure it.
+
+### 9.3 Checks of the sender
+
+| The sender has | `needs_code` | Reaction |
+| --- | --- | --- |
+| no code for this receiver | 1 | end: the receiver needs a code |
+| a code for this receiver | 0 | end. Otherwise a forged receiver could switch the protection off |
+| a code for this receiver | 1 | `tag` of `ACCEPT` is right: go on. It is wrong: end, wrong code |
+
+### 9.4 What it does and does not cover
+
+- Without the code nobody can play, take over a session, end it, listen or pretend to be the receiver. Recorded messages
+  are useless in another session, because its keys depend on new random bytes from both sides.
+- Fields before the `tag`, such as signal strength and the counters, can be read by others but not changed.
+- Somebody in the network can still disturb: by blocking the radio channel, or by sending many `OPEN` that keep pushing
+  each other out of the pending place. A running session is not affected by `OPEN`.
+- Whoever learns the code later can decrypt recorded sessions.
+- mDNS is not protected. A forged announcement leads to a failed connection at most, if the sender has a code for this `id`.
+
+### 9.5 Rules for all receivers
 
 - Every length is checked before a message is read, and no field sets the size of a buffer.
-- No answer is longer than its request, and `STATUS` starts only after an `AUDIO` with the right `session`. An `OPEN`
-  with a forged address therefore triggers a single packet.
-- `AUDIO` and `CLOSE` need the `session` number and the address of the running sender.
+- No answer is longer than its request, and `STATUS` starts only after a valid `AUDIO`. An `OPEN` with a forged address
+  therefore triggers a single packet.
 - The receiver's own volume limit cannot be exceeded.
 
 ## 10. Example packets
 
-For checking an implementation. `AUDIO` shows only the 32 bytes before the samples.
+For checking an implementation. All of them belong to a session with the code `0123-4567-89AB-CDEF`. `AUDIO` shows only
+the first 64 bytes, with 16 of the 480 bytes of encrypted sound; all 240 samples are 1.
 
 ```
-OPEN    55 41 01 01 44 33 22 11 80 bb 00 00 f0 00 01 10 00 00 00 00 00 00 00 00
-ACCEPT  55 41 01 02 44 33 22 11 d4 c3 b2 a1 07 00 01 23 45 67 89 ab 02 00 00 00
-REJECT  55 41 01 03 44 33 22 11 02 00 00 00
-CLOSE   55 41 01 04 d4 c3 b2 a1 01 00 00 00
+OPEN    55 41 01 01 10 11 12 13 14 15 16 17 18 19 1a 1b 1c 1d 1e 1f 80 bb 00 00 f0 00 01 10 00 00 00 00
+OPEN    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+OPEN    00 00 00 00
+ACCEPT  55 41 01 02 10 11 12 13 14 15 16 17 18 19 1a 1b 1c 1d 1e 1f 20 21 22 23 24 25 26 27 28 29 2a 2b
+ACCEPT  2c 2d 2e 2f d4 c3 b2 a1 07 00 01 23 45 67 89 ab 02 01 00 00 5a 16 82 dd 52 d1 cb 75 d0 a9 69 08
+ACCEPT  2c c9 5a 99
+REJECT  55 41 01 03 10 11 12 13 14 15 16 17 18 19 1a 1b 1c 1d 1e 1f 02 00 00 00
+CLOSE   55 41 01 04 d4 c3 b2 a1 01 00 00 00 f3 ca 57 f2 84 3e d1 8e bb 71 31 80 52 5e 64 ab
 AUDIO   55 41 01 05 d4 c3 b2 a1 e0 01 00 00 00 00 00 00 40 42 0f 00 00 00 00 00 07 00 01 00 00 00 00 00
-STATUS  55 41 01 06 d4 c3 b2 a1 07 00 01 23 45 67 89 ab e0 01 00 00 00 00 00 00 00 a6 0e 00 00 00 00 00 14 00 00 00 01 00 00 00 02 00 00 00 e0 01 00 00 24 fa ff ff ec ff c9 02
+AUDIO   88 06 bc 7f 48 b1 da 98 4e 5b ea 2a 58 17 13 ae 27 78 0c 60 8f 76 14 ad dc 71 83 6c 66 7a 05 67
+STATUS  55 41 01 06 d4 c3 b2 a1 07 00 01 23 45 67 89 ab e0 01 00 00 00 00 00 00 00 a6 0e 00 00 00 00 00
+STATUS  14 00 00 00 01 00 00 00 02 00 00 00 e0 01 00 00 24 fa ff ff ec ff c9 02 09 00 00 00 00 00 00 00
+STATUS  db ce c3 28 92 c8 14 39 12 f8 10 8c 0a 8f ac 71
 ```
 
-They stand for: nonce 0x11223344, session 0xA1B2C3D4, clock epoch 7, clock id 01:23:45:67:89:ab, one channel, two
-outputs; `REJECT(FORMAT)`; `CLOSE(STOPPED)`; frame 480 with play time 1,000,000; and a `STATUS` with frame 480 arrived at
-960,000, 20 packets received, 1 late, 2 gaps, 480 concealed frames, margin −1500 µs, rate −20 ppm, −55 dBm, `PLAYING`.
+They stand for: `nonce` 10 to 1f, `receiver_nonce` 20 to 2f, session 0xA1B2C3D4, clock epoch 7, clock id
+01:23:45:67:89:ab, one channel, two outputs; `REJECT(FORMAT)`; `CLOSE(STOPPED)` from the sender; frame 480 with play time
+1,000,000; and a `STATUS` with number 9, frame 480 arrived at 960,000, 20 packets received, 1 late, 2 gaps, 480 concealed
+frames, margin −1500 µs, rate −20 ppm, −55 dBm, `PLAYING`.
+
+The keys of this session:
+
+```
+from the sender    151a881bb7d0cd92fa189cafaa81ccab
+from the receiver  765493ec68489c192cffc7f3caacfc00
+```

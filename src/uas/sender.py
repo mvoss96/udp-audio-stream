@@ -3,16 +3,18 @@
 Like the receiver, the classes know neither sockets nor clocks.
 """
 
-import random
+import secrets
 from collections import deque
 from collections.abc import Callable
 from enum import Enum
 
 import numpy as np
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from .packets import (
     NO_CLOCK,
     NO_ECHO,
+    NONCE_SIZE,
     PACKET_FRAMES,
     Accept,
     Audio,
@@ -25,6 +27,7 @@ from .packets import (
     parse,
     parse_foreign,
 )
+from .security import derive_keys, read_code, seal, unseal
 
 OPEN_PAUSE_US = 100_000
 OPEN_TIMEOUT_US = 3_000_000
@@ -70,11 +73,17 @@ def mix_matrix(part: str, inputs: int) -> np.ndarray:
 class Connection:
     """The session with one receiver. Times are in the sender's clock, except where noted, in microseconds."""
 
-    def __init__(self, send: Callable[[bytes], None], part: str, volume: float, inputs: int, now: int):
+    def __init__(
+        self, send: Callable[[bytes], None], part: str, volume: float, inputs: int, code: str | None, now: int
+    ):
         self._send = send
         self._inputs = inputs
         self._mix = self._next_mix = mix_matrix(part, inputs) * volume
-        self._nonce = random.getrandbits(32)
+        self._code = read_code(code) if code is not None else None
+        self._sender_key: AESGCM | None = None
+        self._receiver_key: AESGCM | None = None
+        self._open = Open(secrets.token_bytes(NONCE_SIZE), channels=self._mix.shape[1]).pack()
+        self._nonce = parse(self._open).nonce
         self._opened = now
         self._next_open = now
         self._closes: list[int] = []
@@ -118,15 +127,12 @@ class Connection:
 
         match parse(data):
             case Accept() as message if self.state is ConnectionState.OPENING and message.nonce == self._nonce:
-                self._session = message.session
-                self._clock_epoch = message.clock_epoch
-                self._clock_id = message.clock_id
-                self.state = ConnectionState.STREAMING
+                self._on_accept(message)
             case Reject() as message if self.state is ConnectionState.OPENING and message.nonce == self._nonce:
                 self._end("the receiver does not support the format")
             case Close() as message if self.state is ConnectionState.STREAMING and message.session == self._session:
-                taken_over = message.reason == CloseReason.TAKEN_OVER
-                self._end("another sender took over" if taken_over else "connection lost")
+                if message.reason == CloseReason.TAKEN_OVER and unseal(self._receiver_key, message):
+                    self._end("another sender took over")
             case Status() as message if self.state is ConnectionState.STREAMING and message.session == self._session:
                 self._on_status(message, now)
 
@@ -134,14 +140,14 @@ class Connection:
         """Send what is due and notice a receiver that is gone. Call it every few milliseconds."""
         while self._closes and self._closes[0] <= now:
             self._closes.pop(0)
-            self._send(Close(self._session, CloseReason.STOPPED).pack())
+            self._send(seal(self._sender_key, Close(self._session, CloseReason.STOPPED)).pack())
 
         if self.state is ConnectionState.OPENING:
             if now - self._opened > OPEN_TIMEOUT_US:
                 self._end("no answer")
             elif self._next_open <= now:
                 self._next_open = now + OPEN_PAUSE_US
-                self._send(Open(self._nonce, channels=self._mix.shape[1]).pack())
+                self._send(self._open)
         elif self.state is ConnectionState.STREAMING:
             if self._last_status is not None and now - self._last_status > STATUS_TIMEOUT_US:
                 self._end("connection lost")
@@ -168,12 +174,31 @@ class Connection:
             self._mix = self._next_mix
 
         data = np.clip(np.rint(mixed), -32768, 32767).astype("<i2").tobytes()
-        self._send(Audio(self._session, frame, play_time, self._clock_epoch, mixed.shape[1], data).pack())
+        audio = Audio(self._session, frame, play_time, self._clock_epoch, mixed.shape[1], data)
+        self._send(seal(self._sender_key, audio).pack())
+
+    def _on_accept(self, message: Accept) -> None:
+        if self._code is None and message.needs_code:
+            self._end("the receiver needs a code")
+            return
+        if self._code is not None:
+            if not message.needs_code:
+                self._end("the receiver has no code")
+                return
+            self._sender_key, self._receiver_key = derive_keys(self._code, message.nonce, message.receiver_nonce)
+            if unseal(self._receiver_key, message, context=self._open) is None:
+                self._end("wrong code")
+                return
+        self._session = message.session
+        self._clock_epoch = message.clock_epoch
+        self._clock_id = message.clock_id
+        self.state = ConnectionState.STREAMING
 
     def _on_status(self, message: Status, now: int) -> None:
-        # The counter only rises, so a lower one belongs to a message that was overtaken
-        if self.status and message.packets_received < self.status.packets_received:
+        if unseal(self._receiver_key, message) is None:
             return
+        if self.status and message.number <= self.status.number:
+            return  # repeated or overtaken by a newer one
 
         self.status = message
         self._last_status = now
@@ -204,9 +229,11 @@ class Sender:
         self._frame = 0
         self._starts: dict[object, float] = {}
 
-    def connect(self, send: Callable[[bytes], None], now: int, part: str = "mono", volume: float = 1.0) -> Connection:
-        """Open a session. `send` delivers a packet to the receiver."""
-        connection = Connection(send, part, volume, self._inputs, now)
+    def connect(
+        self, send: Callable[[bytes], None], now: int, part: str = "mono", volume: float = 1.0, code: str | None = None
+    ) -> Connection:
+        """Open a session. `send` delivers a packet to the receiver. With a code, only a receiver that has it is used."""
+        connection = Connection(send, part, volume, self._inputs, code, now)
         self.connections.append(connection)
         return connection
 

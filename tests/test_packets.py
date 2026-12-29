@@ -4,16 +4,20 @@ from pathlib import Path
 import pytest
 
 from uas.packets import Accept, Audio, Close, Open, Reject, Status, frame_time, parse, parse_foreign
+from uas.security import derive_keys, read_code, seal
 
+CODE = "0123-4567-89AB-CDEF"
+SENDER_NONCE = bytes(range(0x10, 0x20))
+RECEIVER_NONCE = bytes(range(0x20, 0x30))
 EXAMPLES = {
-    "OPEN": Open(nonce=0x11223344, channels=1),
-    "ACCEPT": Accept(0x11223344, 0xA1B2C3D4, 7, bytes.fromhex("0123456789ab"), 2),
-    "REJECT": Reject(0x11223344, 2),
+    "OPEN": Open(nonce=SENDER_NONCE, channels=1),
+    "ACCEPT": Accept(SENDER_NONCE, RECEIVER_NONCE, 0xA1B2C3D4, 7, bytes.fromhex("0123456789ab"), 2, 1),
+    "REJECT": Reject(SENDER_NONCE, 2),
     "CLOSE": Close(0xA1B2C3D4, 1),
     "AUDIO": Audio(0xA1B2C3D4, 480, 1_000_000, 7, 1, b"\x01\x00" * 240),
-    "STATUS": Status(0xA1B2C3D4, 7, bytes.fromhex("0123456789ab"), 480, 960_000, 20, 1, 2, 480, -1500, -20, -55, 2),
+    "STATUS": Status(0xA1B2C3D4, 7, bytes.fromhex("0123456789ab"), 480, 960_000, 20, 1, 2, 480, -1500, -20, -55, 2, 9),
 }
-SIZES = {"OPEN": 24, "ACCEPT": 24, "REJECT": 12, "CLOSE": 12, "AUDIO": 32 + 480, "STATUS": 56}
+SIZES = {"OPEN": 68, "ACCEPT": 68, "REJECT": 24, "CLOSE": 28, "AUDIO": 48 + 480, "STATUS": 80}
 
 
 @pytest.mark.parametrize("name", EXAMPLES)
@@ -23,12 +27,27 @@ def test_message_survives_the_wire(name):
     assert parse(data) == EXAMPLES[name]
 
 
+def protected_examples() -> dict[str, bytes]:
+    """The examples as they are sent in a session with a code."""
+    from_sender, from_receiver = derive_keys(read_code(CODE), SENDER_NONCE, RECEIVER_NONCE)
+    opening = EXAMPLES["OPEN"].pack()
+    return {
+        "OPEN": opening,
+        "ACCEPT": seal(from_receiver, EXAMPLES["ACCEPT"], context=opening).pack(),
+        "REJECT": EXAMPLES["REJECT"].pack(),
+        "CLOSE": seal(from_sender, EXAMPLES["CLOSE"]).pack(),
+        "AUDIO": seal(from_sender, EXAMPLES["AUDIO"]).pack(),
+        "STATUS": seal(from_receiver, EXAMPLES["STATUS"]).pack(),
+    }
+
+
 @pytest.mark.parametrize("name", EXAMPLES)
 def test_example_in_the_specification_is_right(name):
     text = (Path(__file__).parents[1] / "docs" / "protocol.md").read_text(encoding="utf-8")
-    examples = dict(re.findall(r"^(\w+) +((?:[0-9a-f]{2} ?)+)$", text, re.MULTILINE))
-    data = EXAMPLES[name].pack()
-    assert bytes.fromhex(examples[name]) == (data[:32] if name == "AUDIO" else data)
+    examples = re.findall(r"^(\w+) +((?:[0-9a-f]{2} ?)+)$", text, re.MULTILINE)
+    shown = b"".join(bytes.fromhex(part) for key, part in examples if key == name)
+    data = protected_examples()[name]
+    assert shown == (data[:64] if name == "AUDIO" else data)
 
 
 @pytest.mark.parametrize("name", EXAMPLES)
@@ -42,10 +61,11 @@ def test_wrong_length_magic_version_or_type_is_refused(name):
 
 
 def test_foreign_version_is_readable_without_its_layout():
-    data = b"UA\x05\x01" + (1234).to_bytes(4, "little") + b"anything"
-    assert parse_foreign(data, Open.TYPE) == (5, 1234)
+    data = b"UA\x05\x01" + SENDER_NONCE + b"anything"
+    assert parse_foreign(data, Open.TYPE) == (5, SENDER_NONCE)
+    assert parse_foreign(data[:19], Open.TYPE) is None
     assert parse_foreign(data, Reject.TYPE) is None
-    assert parse_foreign(Open(1).pack(), Open.TYPE) is None
+    assert parse_foreign(Open(SENDER_NONCE).pack(), Open.TYPE) is None
 
 
 def test_frame_time():

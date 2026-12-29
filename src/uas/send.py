@@ -20,14 +20,16 @@ VOICE_DSCP = 56
 class Link:
     """Socket and connection to one receiver."""
 
-    def __init__(self, sender: Sender, name: str, address: tuple[str, int], part: str, volume: float):
+    def __init__(
+        self, sender: Sender, name: str, address: tuple[str, int], part: str, volume: float, code: str | None = None
+    ):
         self.name = name
         self._socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         if sys.platform != "win32":  # Windows refuses this value here and needs its qWAVE library instead
             self._socket.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, VOICE_DSCP << 2)
         self._socket.connect(address)
         self._socket.setblocking(False)
-        self.connection: Connection = sender.connect(self._send, clock(), part, volume)
+        self.connection: Connection = sender.connect(self._send, clock(), part, volume, code)
 
     def _send(self, data: bytes) -> None:
         try:
@@ -115,6 +117,9 @@ def main() -> None:
         metavar="receiver[=part]",
         help="name or id, and what it plays: stereo, mono, left, right or the number of a channel in the file",
     )
+    parser.add_argument(
+        "--code", action="append", default=[], metavar="receiver=code", help="code of a receiver; may be repeated"
+    )
     parser.add_argument("--volume", type=float, default=0.25, help="factor from 0 to 1")
     parser.add_argument("--delay", type=int, default=40, help="delay in milliseconds, 20 to 150")
     parser.add_argument("--address", help="own IPv4 address, for computers with several network adapters")
@@ -125,11 +130,16 @@ def main() -> None:
     found = find(args.address or local_address())
     if args.file is None:
         for receiver in found:
-            print(f"{receiver.name}  id {receiver.id}  outputs {receiver.outputs}  {receiver.address}:{receiver.port}")
+            lock = "  needs a code" if receiver.needs_code else ""
+            print(
+                f"{receiver.name}  id {receiver.id}  outputs {receiver.outputs}  "
+                f"{receiver.address}:{receiver.port}{lock}"
+            )
         return
     if not args.receivers:
         parser.error("name at least one receiver")
 
+    codes = dict(entry.rpartition("=")[::2] for entry in args.code)
     samples = read_wav(args.file)
     sender = Sender(samples.shape[1], args.delay * 1000)
     links = []
@@ -138,7 +148,8 @@ def main() -> None:
         receiver = choose(target, found)
         part = part or ("stereo" if receiver.outputs == 2 else "mono")
         try:
-            links.append(Link(sender, receiver.name, (receiver.address, receiver.port), part, args.volume))
+            address = (receiver.address, receiver.port)
+            links.append(Link(sender, receiver.name, address, part, args.volume, codes.get(target)))
         except ValueError as error:
             parser.error(str(error))
 
