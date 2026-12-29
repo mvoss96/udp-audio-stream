@@ -22,6 +22,7 @@ class Found:
     version: int
     outputs: int
     needs_code: bool
+    has_mic: bool
     address: str
     port: int
 
@@ -31,7 +32,7 @@ def make_id(port: int) -> str:
     return hashlib.sha256(f"{uuid.getnode()}:{port}".encode()).hexdigest()[:12]
 
 
-def announce(name: str, address: str, port: int, outputs: int, needs_code: bool) -> Zeroconf:
+def announce(name: str, address: str, port: int, outputs: int, needs_code: bool, has_mic: bool) -> Zeroconf:
     """Announce a receiver until the returned object is closed."""
     zeroconf = Zeroconf(interfaces=[address])
     receiver_id = make_id(port)
@@ -45,6 +46,7 @@ def announce(name: str, address: str, port: int, outputs: int, needs_code: bool)
             "ver": str(VERSION),
             "out": str(outputs),
             "code": str(int(needs_code)),
+            "mic": str(int(has_mic)),
             "model": "uas reference receiver",
         },
         server=f"uas-{receiver_id}.local.",
@@ -56,13 +58,16 @@ def announce(name: str, address: str, port: int, outputs: int, needs_code: bool)
 def read_info(info: ServiceInfo) -> Found | None:
     """Return the announced receiver, or None if a required key is missing or unusable."""
     texts = {key: value for key, value in info.decoded_properties.items() if value}
-    version, outputs, needs_code = (texts.get(key, "") for key in ("ver", "out", "code"))
+    version, outputs, needs_code, has_mic = (texts.get(key, "") for key in ("ver", "out", "code", "mic"))
     addresses = info.parsed_addresses()
-    keys_are_usable = "id" in texts and version.isdecimal() and outputs in ("1", "2") and needs_code in ("0", "1")
+    flags_are_usable = needs_code in ("0", "1") and has_mic in ("0", "1")
+    keys_are_usable = "id" in texts and version.isdecimal() and outputs in ("1", "2") and flags_are_usable
     if not keys_are_usable or not addresses:
         return None
     name = info.name.removesuffix(f".{SERVICE}")
-    return Found(name, texts["id"], int(version), int(outputs), needs_code == "1", addresses[0], info.port)
+    return Found(
+        name, texts["id"], int(version), int(outputs), needs_code == "1", has_mic == "1", addresses[0], info.port
+    )
 
 
 def find(address: str, seconds: float = 2.0) -> list[Found]:

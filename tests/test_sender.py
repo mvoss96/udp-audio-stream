@@ -3,7 +3,7 @@ from dataclasses import replace
 import numpy as np
 import pytest
 
-from uas.packets import PACKET_FRAMES, Accept, Close, CloseReason, Reject, RejectReason, Status, parse
+from uas.packets import PACKET_FRAMES, Accept, Close, CloseReason, Mic, Reject, RejectReason, Status, parse
 from uas.security import derive_keys, new_code, read_code, seal
 from uas.sender import ConnectionState, Sender, mix_matrix
 
@@ -259,3 +259,39 @@ def test_forged_messages_from_the_receiver_are_ignored():
     assert peer.connection.status.packets_received == 1
     peer.connection.receive(seal(key, Close(5, CloseReason.TAKEN_OVER)).pack(), 0)
     assert peer.connection.reason == "another sender took over"
+
+
+def test_microphone_needs_a_code():
+    with pytest.raises(ValueError):
+        Peer(Sender(), with_microphone=True)
+
+
+def test_only_genuine_microphone_sound_is_used():
+    code = new_code()
+    sender = Sender()
+    peer = Peer(sender, code=code, with_microphone=True)
+    sender.tick(0)
+    [message] = peer.take()
+    assert message.wants_mic == 1
+    accept, key = answer_with_code(code, message)
+    peer.connection.receive(accept.pack(), 0)
+    heard = []
+    peer.connection.microphone.receive = lambda message, now: heard.append(message)
+    genuine = Mic(5, 0, 0, 1, 1, b"\x05\x00" * 240)
+    peer.connection.receive(genuine.pack(), 0)
+    peer.connection.receive(seal(key, replace(genuine, session=6)).pack(), 0)
+    peer.connection.receive(seal(key, replace(genuine, frame=7)).pack(), 0)
+    assert heard == []
+    peer.connection.receive(seal(key, genuine).pack(), 0)
+    assert [message.samples for message in heard] == [genuine.samples]
+
+
+def test_microphone_sound_that_was_not_requested_is_ignored():
+    code = new_code()
+    sender = Sender()
+    peer = Peer(sender, code=code)
+    sender.tick(0)
+    accept, key = answer_with_code(code, peer.take()[0])
+    peer.connection.receive(accept.pack(), 0)
+    peer.connection.receive(seal(key, Mic(5, 0, 0, 1, 1, bytes(480))).pack(), 0)
+    assert peer.connection.microphone is None

@@ -32,17 +32,19 @@ class Box:
     clock_offset: int
     clock_ppm: float
     blocks: list[tuple[int, np.ndarray]] = field(default_factory=list)  # network time, samples
+    heard: list[tuple[int, np.ndarray]] = field(default_factory=list)  # the same for its microphone
+    recorded_packets: int = 0
 
     def clock(self, time: int) -> int:
         return self.clock_offset + time + round(time * self.clock_ppm / 1_000_000)
 
-    def frames_at(self, start: int, end: int) -> dict[int, int]:
-        """Network time at which each frame was played, for blocks that contain the undisturbed test sound."""
-        played = {}
-        for time, block in self.blocks:
+    def frames_at(self, start: int, end: int, of_microphone: bool = False) -> list[tuple[int, int]]:
+        """First frame and network time of every block that contains the undisturbed test sound."""
+        played = []
+        for time, block in self.heard if of_microphone else self.blocks:
             samples = block[:, 0].astype(int)
             if start <= time < end and np.all(np.diff(samples) == 1):
-                played[int(samples[0])] = time
+                played.append((int(samples[0]), time))
         return played
 
 
@@ -61,7 +63,12 @@ class Network:
         self._at(0, self._write)
 
     def add(
-        self, clock_id: bytes = bytes(6), clock_offset: int = 0, clock_ppm: float = 0, code: str | None = None, **options
+        self,
+        clock_id: bytes = bytes(6),
+        clock_offset: int = 0,
+        clock_ppm: float = 0,
+        code: str | None = None,
+        **options,
     ) -> Box:
         number = len(self.boxes)
 
@@ -71,12 +78,18 @@ class Network:
                 self._at(self.time + transit, lambda: box.receiver.receive(data, SENDER, box.clock(self.time)))
 
         def to_sender(data: bytes, address) -> None:
-            self._at(self.time + 1000, lambda: box.connection.receive(data, self.time))
+            transit = self.delay(self.time, number)
+            if transit is not None:
+                self._at(self.time + transit, lambda: box.connection.receive(data, self.time))
 
+        has_mic = options.get("with_microphone", False)
         connection = self.sender.connect(to_box, self.time, code=code, **options)
-        box = Box(Receiver(to_sender, 1, clock_id, code=code), connection, clock_offset, clock_ppm)
+        box = Box(Receiver(to_sender, 1, clock_id, code=code, has_mic=has_mic), connection, clock_offset, clock_ppm)
         self.boxes.append(box)
         self._at(self.time, lambda: self._render(box))
+        if has_mic:
+            self._record(box, self.time, 1)
+            self._listen(box)
         return box
 
     def run(self, until: int) -> None:
@@ -106,3 +119,16 @@ class Network:
         leaves = self.time + OUTPUT_LEAD_US
         box.blocks.append((leaves, box.receiver.render(box.clock(leaves), now)))
         self._at(self.time + BLOCK_US, lambda: self._render(box))
+
+    def _record(self, box: Box, start: int, count: int) -> None:
+        """Record the next packet of the test sound. A microphone runs with the receiver's clock."""
+        if box.receiver.is_recording:
+            samples = ramp(box.recorded_packets * PACKET_FRAMES)[:, 0]
+            box.receiver.record(samples, box.clock(self.time) - PACKET_US)
+            box.recorded_packets += 1
+        next_time = start + round(count * PACKET_US * (1 - box.clock_ppm / 1_000_000))
+        self._at(next_time, lambda: self._record(box, start, count + 1))
+
+    def _listen(self, box: Box) -> None:
+        box.heard.append((self.time, box.connection.microphone.render(self.time)))
+        self._at(self.time + BLOCK_US, lambda: self._listen(box))

@@ -12,6 +12,7 @@ reference receiver in Python.
 - Receivers that read the same clock, such as the clock of the Wi-Fi access point, play the same frame at the same time.
 - Receivers are found with mDNS (`_udpaudio._udp`).
 - A receiver can require a code. Then the sound is encrypted (AES-128-GCM), and only senders with the code can play.
+- A receiver with a code can have a microphone, for headsets. It is sent back encrypted, and only to a sender that asks.
 - 48 kHz, 16 bit, packets of 5 ms. Lost packets are faded out, never repeated.
 
 ## Try it
@@ -41,19 +42,29 @@ uas-send music.wav "Desk left=left" --code "Desk left=K7QF-0112-3456-789A"
 
 Pass the printed code to `--code` of the receiver to keep it for the next start.
 
+`--microphone` adds the way back. The receiver sends a WAV file in place of a real microphone, and the sender writes what
+arrives into another one:
+
+```
+uas-receive heard.wav --name Headset --microphone voice.wav --code
+uas-send music.wav Headset --code Headset=K7QF-0112-3456-789A --microphone Headset=recorded.wav
+```
+
 ## Code
 
 | File in `src/uas` | Content |
 | --- | --- |
-| `packets.py` | the six messages |
+| `packets.py` | the seven messages |
 | `receiver.py` | session rules of the receiver |
 | `playout.py` | buffer, drift correction and fades of the receiver |
 | `sender.py` | connections, schedule and channels of the sender |
+| `microphone.py` | buffer of the sender for a receiver's microphone |
+| `schedule.py` | how a schedule follows the measured arrivals, for both directions |
 | `security.py` | codes, keys, tags and encryption |
 | `discovery.py` | mDNS |
 | `receive.py`, `send.py` | the two programs with their sockets |
 
-`packets.py`, `receiver.py`, `playout.py` and `sender.py` use neither sockets nor a clock of their own: packets and times
+`packets.py`, `receiver.py`, `playout.py`, `sender.py` and `microphone.py` use neither sockets nor a clock of their own: packets and times
 are passed in. The tests use this to run sender and receivers in virtual time, with jitter, loss, stalls and clocks that
 run wrong, and to attack both sides with forged packets.
 
@@ -69,7 +80,7 @@ python -m pytest
   group.
 - On Windows the sender does not mark its packets as voice. Windows refuses DSCP 56 through the normal socket option and
   needs its qWAVE library for it.
-- The receiver has no audio output, only the WAV file.
+- The receiver has no audio output and no real microphone, only WAV files.
 
 ## License
 

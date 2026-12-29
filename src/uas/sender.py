@@ -11,6 +11,7 @@ from enum import Enum
 import numpy as np
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
+from .microphone import Microphone
 from .packets import (
     NO_CLOCK,
     NO_ECHO,
@@ -20,6 +21,7 @@ from .packets import (
     Audio,
     Close,
     CloseReason,
+    Mic,
     Open,
     Reject,
     Status,
@@ -27,6 +29,7 @@ from .packets import (
     parse,
     parse_foreign,
 )
+from .schedule import follow
 from .security import derive_keys, read_code, seal, unseal
 
 OPEN_PAUSE_US = 100_000
@@ -37,8 +40,6 @@ CLOSE_PAUSE_US = 20_000
 
 MIN_ARRIVALS = 3
 ARRIVAL_WINDOW = 50  # STATUS messages, 5 seconds
-MAX_SLEW_US = 2.5  # per packet, 500 us per second
-MAX_SCHEDULE_ERROR_US = 2000
 
 
 class ConnectionState(Enum):
@@ -74,16 +75,26 @@ class Connection:
     """The session with one receiver. Times are in the sender's clock, except where noted, in microseconds."""
 
     def __init__(
-        self, send: Callable[[bytes], None], part: str, volume: float, inputs: int, code: str | None, now: int
+        self,
+        send: Callable[[bytes], None],
+        part: str,
+        volume: float,
+        inputs: int,
+        code: str | None,
+        microphone: Microphone | None,
+        now: int,
     ):
+        if microphone and code is None:
+            raise ValueError("a microphone needs a code")
         self._send = send
         self._inputs = inputs
         self._mix = self._next_mix = mix_matrix(part, inputs) * volume
         self._code = read_code(code) if code is not None else None
         self._sender_key: AESGCM | None = None
         self._receiver_key: AESGCM | None = None
-        self._open = Open(secrets.token_bytes(NONCE_SIZE), channels=self._mix.shape[1]).pack()
-        self._nonce = parse(self._open).nonce
+        self._nonce = secrets.token_bytes(NONCE_SIZE)
+        self._open = Open(self._nonce, channels=self._mix.shape[1], wants_mic=int(microphone is not None)).pack()
+        self.microphone = microphone
         self._opened = now
         self._next_open = now
         self._closes: list[int] = []
@@ -135,6 +146,8 @@ class Connection:
                     self._end("another sender took over")
             case Status() as message if self.state is ConnectionState.STREAMING and message.session == self._session:
                 self._on_status(message, now)
+            case Mic() as message if self.state is ConnectionState.STREAMING and message.session == self._session:
+                self._on_mic(message, now)
 
     def tick(self, now: int) -> None:
         """Send what is due and notice a receiver that is gone. Call it every few milliseconds."""
@@ -210,6 +223,10 @@ class Connection:
         if message.echo_frame != NO_ECHO:
             self._arrivals.append(message.echo_rx_time - frame_time(message.echo_frame))
 
+    def _on_mic(self, message: Mic, now: int) -> None:
+        if self.microphone and message.frame % PACKET_FRAMES == 0 and (clear := unseal(self._receiver_key, message)):
+            self.microphone.receive(clear, now)
+
     def _end(self, reason: str) -> None:
         if self.state is not ConnectionState.CLOSED:
             self.state = ConnectionState.CLOSED
@@ -230,10 +247,20 @@ class Sender:
         self._starts: dict[object, float] = {}
 
     def connect(
-        self, send: Callable[[bytes], None], now: int, part: str = "mono", volume: float = 1.0, code: str | None = None
+        self,
+        send: Callable[[bytes], None],
+        now: int,
+        part: str = "mono",
+        volume: float = 1.0,
+        code: str | None = None,
+        with_microphone: bool = False,
     ) -> Connection:
-        """Open a session. `send` delivers a packet to the receiver. With a code, only a receiver that has it is used."""
-        connection = Connection(send, part, volume, self._inputs, code, now)
+        """Open a session. `send` delivers a packet to the receiver.
+
+        With a code, only a receiver that has it is used. The microphone needs a code.
+        """
+        microphone = Microphone(self.delay_us) if with_microphone else None
+        connection = Connection(send, part, volume, self._inputs, code, microphone, now)
         self.connections.append(connection)
         return connection
 
@@ -265,11 +292,6 @@ class Sender:
                 group = connection.clock_group
                 slowest[group] = max(arrival, slowest.get(group, arrival))
 
-        starts = {}
-        for group, arrival in slowest.items():
-            wanted = arrival + self.delay_us
-            start = self._starts.get(group, wanted)
-            error = wanted - start
-            is_jump = abs(error) > MAX_SCHEDULE_ERROR_US
-            starts[group] = wanted if is_jump else start + max(-MAX_SLEW_US, min(MAX_SLEW_US, error))
-        self._starts = starts
+        self._starts = {
+            group: follow(self._starts.get(group), arrival + self.delay_us) for group, arrival in slowest.items()
+        }

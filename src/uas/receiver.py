@@ -23,6 +23,7 @@ from .packets import (
     Audio,
     Close,
     CloseReason,
+    Mic,
     Open,
     Reject,
     RejectReason,
@@ -54,11 +55,13 @@ class Session:
     nonce: bytes
     session: int
     channels: int
+    wants_mic: bool
     last_valid: int
     sender_key: AESGCM | None = None
     receiver_key: AESGCM | None = None
     accept: bytes = b""
     status_number: int = 0
+    mic_frame: int = 0
     next_status: int | None = None
     last_playable: int | None = None
     packets_received: int = 0
@@ -71,7 +74,7 @@ class Receiver:
     """Session rules and playback. All times are in the receiver's own clock, in microseconds.
 
     clock_id names the clock when other receivers read the same one; None means the clock is not ready yet. With a code,
-    only senders that know it can play.
+    only senders that know it can play. A microphone needs a code, so that no stranger can listen.
     """
 
     def __init__(
@@ -81,12 +84,16 @@ class Receiver:
         clock_id: bytes | None = NO_CLOCK,
         max_gain: float = 1.0,
         code: str | None = None,
+        has_mic: bool = False,
     ):
+        if has_mic and code is None:
+            raise ValueError("a microphone needs a code")
         self._send = send
         self._outputs = outputs
         self._clock_id = clock_id
         self._clock_epoch = 1
         self._max_gain = max_gain
+        self._has_mic = has_mic
         self._playout = Playout(outputs)
         self._code = read_code(code) if code is not None else None
         self._session: Session | None = None
@@ -97,6 +104,11 @@ class Receiver:
     @property
     def is_open(self) -> bool:
         return self._session is not None
+
+    @property
+    def is_recording(self) -> bool:
+        """Whether the running session gets the sound of the microphone."""
+        return self._session is not None and self._session.wants_mic
 
     def receive(self, data: bytes, address: Address, now: int) -> None:
         """Handle a packet that arrived at `now`."""
@@ -139,6 +151,16 @@ class Receiver:
         block = self._playout.render(play_time) * self._max_gain
         return np.clip(np.rint(block), -32768, 32767).astype(np.int16)
 
+    def record(self, samples: np.ndarray, capture_time: int) -> None:
+        """Send 240 frames from the microphone, as soon as they exist. capture_time belongs to the first of them."""
+        if not self.is_recording:
+            return
+        session = self._session
+        data = samples.astype("<i2").tobytes()
+        message = Mic(session.session, session.mic_frame, capture_time, self._clock_epoch, 1, data)
+        self._send(seal(session.receiver_key, message).pack(), session.address)
+        session.mic_frame += PACKET_FRAMES
+
     def break_clock(self, clock_id: bytes = NO_CLOCK) -> None:
         """Report that the clock jumped or was replaced by another one. All known play times become invalid."""
         self._clock_id = clock_id
@@ -159,7 +181,8 @@ class Receiver:
             return
 
         format_is_right = (message.sample_rate, message.packet_frames, message.bits) == (SAMPLE_RATE, PACKET_FRAMES, 16)
-        if not format_is_right or not 1 <= message.channels <= self._outputs:
+        mic_is_right = message.wants_mic in (0, int(self._has_mic))
+        if not format_is_right or not mic_is_right or not 1 <= message.channels <= self._outputs:
             self._send(Reject(message.nonce, RejectReason.FORMAT).pack(), address)
             return
 
@@ -168,7 +191,8 @@ class Receiver:
                 self._send(session.accept, address)
                 return
 
-        session = Session(address, message.nonce, 1 + secrets.randbelow(2**32 - 1), message.channels, now)
+        number = 1 + secrets.randbelow(2**32 - 1)
+        session = Session(address, message.nonce, number, message.channels, message.wants_mic == 1, now)
         receiver_nonce = secrets.token_bytes(NONCE_SIZE)
         if self._code is not None:
             session.sender_key, session.receiver_key = derive_keys(self._code, message.nonce, receiver_nonce)
@@ -223,7 +247,8 @@ class Receiver:
             session.echo = (transit, message.frame, now)
 
         ahead = message.play_time - now
-        if message.play_time == 0 or message.clock_epoch != self._clock_epoch or not -MAX_LATE_US < ahead <= MAX_AHEAD_US:
+        is_scheduled = message.play_time != 0 and message.clock_epoch == self._clock_epoch
+        if not is_scheduled or not -MAX_LATE_US < ahead <= MAX_AHEAD_US:
             return
 
         session.last_playable = now

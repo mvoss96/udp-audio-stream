@@ -3,6 +3,7 @@
 import random
 
 from simulation import OUTPUT_LEAD_US, RAMP_US, Box, Network
+from uas.playout import BLOCK_US
 from uas.security import new_code
 from uas.sender import ConnectionState, Sender
 
@@ -15,11 +16,12 @@ def jitter(seed: int, longest: int = 15_000):
     return lambda time, box: 1000 + (generator.randrange(longest) if generator.random() < 0.3 else 0)
 
 
-def delays_of(box: Box, start: int, end: int) -> list[float]:
+def delays_of(box: Box, start: int, end: int, of_microphone: bool = False) -> list[float]:
     """Time from writing to playing, for every undisturbed block of the test sound."""
-    delays = [(time - frame * 125 / 6) % RAMP_US for frame, time in box.frames_at(start, end).items()]
-    assert delays, "no sound in this time"
-    return delays
+    frames = box.frames_at(start, end, of_microphone)
+    # The block in which the test sound starts again is not counted as undisturbed
+    assert len(frames) >= 0.98 * (end - start) / BLOCK_US, "sound is missing"
+    return [(time - frame * 125 / 6) % RAMP_US for frame, time in frames]
 
 
 def spread(network: Network, start: int, end: int) -> int:
@@ -135,3 +137,39 @@ def test_output_lead_reduces_the_margin():
     box = network.add()
     network.run(3_000_000)
     assert abs(box.connection.status.min_margin_us - (40_000 - OUTPUT_LEAD_US)) <= 1
+
+
+def test_microphone_arrives_without_gaps_and_with_the_chosen_delay():
+    network = Network(Sender(1, delay_us=40_000), jitter(4))
+    box = network.add(code=new_code(), with_microphone=True)
+    network.run(5_000_000)
+    assert box.connection.microphone.gaps == 0
+    delays = delays_of(box, 1_000_000, 5_000_000, of_microphone=True)
+    assert max(delays) - min(delays) <= 42
+
+
+def test_microphone_with_a_wrong_clock_is_followed():
+    # After 8 seconds the clocks are 2.4 ms apart
+    for ppm in (300, -300):
+        network = Network(Sender(1), jitter(5))
+        box = network.add(clock_ppm=ppm, code=new_code(), with_microphone=True)
+        network.run(8_000_000)
+        assert box.connection.microphone.gaps == 0
+        assert box.heard[-1][1].any()
+
+
+def test_microphone_starts_without_a_gap_when_packets_overtake_each_other():
+    for seed in range(20):
+        network = Network(Sender(1), jitter(seed))
+        box = network.add(code=new_code(), with_microphone=True)
+        network.run(600_000)
+        assert box.connection.microphone.gaps == 0
+        assert box.heard[-1][1].any()
+
+
+def test_lost_microphone_packets_make_short_gaps():
+    network = Network(Sender(1), lambda time, box: None if 2_000_000 <= time < 2_005_000 else 1000)
+    box = network.add(code=new_code(), with_microphone=True)
+    network.run(3_000_000)
+    assert box.connection.microphone.gaps == 1
+    assert box.heard[-1][1].any()

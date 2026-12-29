@@ -1,4 +1,4 @@
-"""The six messages of UDP Audio Stream, see docs/protocol.md."""
+"""The seven messages of UDP Audio Stream, see docs/protocol.md."""
 
 import struct
 from dataclasses import astuple, dataclass
@@ -54,13 +54,14 @@ class Message:
 @dataclass(frozen=True)
 class Open(Message):
     TYPE = 1
-    LAYOUT = struct.Struct("<2sBB 16sIHBB 40x")
+    LAYOUT = struct.Struct("<2sBB 16sIHBBB 39x")
 
     nonce: bytes
     sample_rate: int = SAMPLE_RATE
     packet_frames: int = PACKET_FRAMES
     channels: int = 1
     bits: int = 16
+    wants_mic: int = 0
 
 
 @dataclass(frozen=True)
@@ -105,10 +106,25 @@ class Close(Message):
         return self.reason
 
 
-@dataclass(frozen=True)
-class Audio(Message):
-    TYPE = 5
+class SoundMessage(Message):
+    """Base of the messages with sound: the samples follow the fixed layout."""
+
     LAYOUT = struct.Struct("<2sBB IQqHB 5x 16s")
+    MAX_CHANNELS: ClassVar[int]
+
+    @property
+    def counter(self) -> int:
+        return self.frame
+
+    def pack(self) -> bytes:
+        *fields, samples, tag = astuple(self)
+        return self.LAYOUT.pack(MAGIC, VERSION, self.TYPE, *fields, tag) + samples
+
+
+@dataclass(frozen=True)
+class Audio(SoundMessage):
+    TYPE = 5
+    MAX_CHANNELS = 2
 
     session: int
     frame: int
@@ -118,23 +134,19 @@ class Audio(Message):
     samples: bytes
     tag: bytes = NO_TAG
 
-    @property
-    def counter(self) -> int:
-        return self.frame
 
-    def pack(self) -> bytes:
-        header = self.LAYOUT.pack(
-            MAGIC,
-            VERSION,
-            self.TYPE,
-            self.session,
-            self.frame,
-            self.play_time,
-            self.clock_epoch,
-            self.channels,
-            self.tag,
-        )
-        return header + self.samples
+@dataclass(frozen=True)
+class Mic(SoundMessage):
+    TYPE = 7
+    MAX_CHANNELS = 1
+
+    session: int
+    frame: int
+    capture_time: int
+    clock_epoch: int
+    channels: int
+    samples: bytes
+    tag: bytes = NO_TAG
 
 
 @dataclass(frozen=True)
@@ -163,6 +175,7 @@ class Status(Message):
         return self.number
 
 
+_WITH_SOUND = {message.TYPE: message for message in (Audio, Mic)}
 _FIXED_SIZE = {message.TYPE: message for message in (Open, Accept, Reject, Close, Status)}
 
 
@@ -171,13 +184,13 @@ def parse(data: bytes) -> Message | None:
     if len(data) < 4 or data[:2] != MAGIC or data[2] != VERSION:
         return None
 
-    if data[3] == Audio.TYPE:
-        if len(data) < Audio.LAYOUT.size:
+    if with_sound := _WITH_SOUND.get(data[3]):
+        if len(data) < with_sound.LAYOUT.size:
             return None
-        *fields, tag = Audio.LAYOUT.unpack_from(data)[3:]
-        audio = Audio(*fields, samples=data[Audio.LAYOUT.size :], tag=tag)
-        size_is_right = len(audio.samples) == PACKET_FRAMES * 2 * audio.channels
-        return audio if size_is_right and audio.channels in (1, 2) else None
+        *fields, tag = with_sound.LAYOUT.unpack_from(data)[3:]
+        sound = with_sound(*fields, samples=data[with_sound.LAYOUT.size :], tag=tag)
+        size_is_right = len(sound.samples) == PACKET_FRAMES * 2 * sound.channels
+        return sound if size_is_right and 1 <= sound.channels <= with_sound.MAX_CHANNELS else None
 
     message = _FIXED_SIZE.get(data[3])
     if message is None or len(data) != message.LAYOUT.size:

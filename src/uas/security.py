@@ -10,13 +10,13 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.hashes import SHA256
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
-from .packets import TAG_SIZE, Accept, Audio, Close, Status
+from .packets import TAG_SIZE, Accept, Audio, Close, Mic, SoundMessage, Status
 
 CODE_LETTERS = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
 CODE_LENGTH = 16
 KEY_SIZE = 16
 
-Protected = TypeVar("Protected", Accept, Close, Audio, Status)
+Protected = TypeVar("Protected", Accept, Close, Audio, Status, Mic)
 
 
 def new_code() -> str:
@@ -44,22 +44,22 @@ def seal(key: AESGCM | None, message: Protected, context: bytes = b"") -> Protec
     """Add the tag and encrypt the samples. Without a key the message stays as it is."""
     if key is None:
         return message
-    samples = message.samples if isinstance(message, Audio) else b""
+    samples = message.samples if isinstance(message, SoundMessage) else b""
     sealed = key.encrypt(_aead_nonce(message), samples, context + _clear_part(message))
     message = replace(message, tag=sealed[-TAG_SIZE:])
-    return replace(message, samples=sealed[:-TAG_SIZE]) if isinstance(message, Audio) else message
+    return replace(message, samples=sealed[:-TAG_SIZE]) if isinstance(message, SoundMessage) else message
 
 
 def unseal(key: AESGCM | None, message: Protected, context: bytes = b"") -> Protected | None:
     """Check the tag and decrypt the samples. Return None for a forged message."""
     if key is None:
         return message
-    samples = message.samples if isinstance(message, Audio) else b""
+    samples = message.samples if isinstance(message, SoundMessage) else b""
     try:
         clear = key.decrypt(_aead_nonce(message), samples + message.tag, context + _clear_part(message))
     except InvalidTag:
         return None
-    return replace(message, samples=clear) if isinstance(message, Audio) else message
+    return replace(message, samples=clear) if isinstance(message, SoundMessage) else message
 
 
 def _aead_nonce(message: Protected) -> bytes:

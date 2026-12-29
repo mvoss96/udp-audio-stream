@@ -9,8 +9,9 @@ import wave
 import numpy as np
 
 from .discovery import Found, find
-from .net import clock, local_address
-from .packets import PACKET_FRAMES, PACKET_US, SAMPLE_RATE, VERSION
+from .net import clock, create_wav, local_address, read_wav
+from .packets import PACKET_FRAMES, PACKET_US, VERSION
+from .playout import BLOCK_US
 from .sender import Connection, ConnectionState, Sender
 
 MAX_BACKLOG = 20  # packets
@@ -18,24 +19,40 @@ VOICE_DSCP = 56
 
 
 class Link:
-    """Socket and connection to one receiver."""
+    """Socket and connection to one receiver. The sound of its microphone goes to `recording`."""
 
     def __init__(
-        self, sender: Sender, name: str, address: tuple[str, int], part: str, volume: float, code: str | None = None
+        self,
+        sender: Sender,
+        name: str,
+        address: tuple[str, int],
+        part: str,
+        volume: float,
+        code: str | None = None,
+        recording: wave.Wave_write | None = None,
     ):
         self.name = name
+        self._recording = recording
+        self._recording_due = clock()
         self._socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         if sys.platform != "win32":  # Windows refuses this value here and needs its qWAVE library instead
             self._socket.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, VOICE_DSCP << 2)
         self._socket.connect(address)
         self._socket.setblocking(False)
-        self.connection: Connection = sender.connect(self._send, clock(), part, volume, code)
+        self.connection: Connection = sender.connect(self._send, clock(), part, volume, code, recording is not None)
 
     def _send(self, data: bytes) -> None:
         try:
             self._socket.send(data)
         except OSError:
             pass  # counts as a lost packet
+
+    def record(self) -> None:
+        """Write the microphone's sound up to now."""
+        while self._recording and self._recording_due <= clock():
+            block = self.connection.microphone.render(self._recording_due)
+            self._recording.writeframesraw(block.tobytes())
+            self._recording_due += BLOCK_US
 
     def receive(self) -> None:
         while True:
@@ -86,16 +103,8 @@ def play(sender: Sender, links: list[Link], samples: np.ndarray) -> None:
 def _exchange(sender: Sender, links: list[Link]) -> None:
     for link in links:
         link.receive()
+        link.record()
     sender.tick(clock())
-
-
-def read_wav(path: str) -> np.ndarray:
-    """Return the samples with one column per channel."""
-    with wave.open(path, "rb") as file:
-        if (file.getframerate(), file.getsampwidth()) != (SAMPLE_RATE, 2):
-            raise SystemExit(f"{path} is not a WAV file with 48 kHz and 16 bit")
-        data = np.frombuffer(file.readframes(file.getnframes()), "<i2")
-        return data.reshape(-1, file.getnchannels())
 
 
 def choose(target: str, receivers: list[Found]) -> Found:
@@ -120,6 +129,13 @@ def main() -> None:
     parser.add_argument(
         "--code", action="append", default=[], metavar="receiver=code", help="code of a receiver; may be repeated"
     )
+    parser.add_argument(
+        "--microphone",
+        action="append",
+        default=[],
+        metavar="receiver=file",
+        help="WAV file for the sound of a receiver's microphone; may be repeated",
+    )
     parser.add_argument("--volume", type=float, default=0.25, help="factor from 0 to 1")
     parser.add_argument("--delay", type=int, default=40, help="delay in milliseconds, 20 to 150")
     parser.add_argument("--address", help="own IPv4 address, for computers with several network adapters")
@@ -130,16 +146,17 @@ def main() -> None:
     found = find(args.address or local_address())
     if args.file is None:
         for receiver in found:
-            lock = "  needs a code" if receiver.needs_code else ""
+            notes = ("  needs a code" if receiver.needs_code else "") + ("  microphone" if receiver.has_mic else "")
             print(
                 f"{receiver.name}  id {receiver.id}  outputs {receiver.outputs}  "
-                f"{receiver.address}:{receiver.port}{lock}"
+                f"{receiver.address}:{receiver.port}{notes}"
             )
         return
     if not args.receivers:
         parser.error("name at least one receiver")
 
     codes = dict(entry.rpartition("=")[::2] for entry in args.code)
+    recordings = {name: create_wav(file, 1) for name, _, file in (entry.partition("=") for entry in args.microphone)}
     samples = read_wav(args.file)
     sender = Sender(samples.shape[1], args.delay * 1000)
     links = []
@@ -149,7 +166,9 @@ def main() -> None:
         part = part or ("stereo" if receiver.outputs == 2 else "mono")
         try:
             address = (receiver.address, receiver.port)
-            links.append(Link(sender, receiver.name, address, part, args.volume, codes.get(target)))
+            links.append(
+                Link(sender, receiver.name, address, part, args.volume, codes.get(target), recordings.get(target))
+            )
         except ValueError as error:
             parser.error(str(error))
 
@@ -162,6 +181,8 @@ def main() -> None:
             sender.tick(clock())
             time.sleep(0.005)
 
+    for recording in recordings.values():
+        recording.close()
     for link in links:
         status = link.connection.status
         counts = f"{status.gaps} gaps, {status.packets_late} late packets" if status else "no report"

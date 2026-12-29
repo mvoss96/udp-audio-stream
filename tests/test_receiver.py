@@ -12,6 +12,7 @@ from uas.packets import (
     Audio,
     Close,
     CloseReason,
+    Mic,
     Open,
     Reject,
     RejectReason,
@@ -224,12 +225,12 @@ def test_random_packets_do_no_harm():
 class CodeBench(Bench):
     """A receiver with a code and a sender that knows it."""
 
-    def __init__(self):
+    def __init__(self, **options):
         self.code = new_code()
-        super().__init__(outputs=1, code=self.code)
+        super().__init__(outputs=1, code=self.code, **options)
 
-    def handshake(self, address=A, number=1, now=0):
-        message = Open(nonce(number))
+    def handshake(self, address=A, number=1, now=0, wants_mic=0):
+        message = Open(nonce(number), wants_mic=wants_mic)
         [(accept, _)] = self.give(message, address, now)
         keys = derive_keys(read_code(self.code), message.nonce, accept.receiver_nonce)
         assert accept.needs_code and unseal(keys[1], accept, context=message.pack())
@@ -313,3 +314,62 @@ def test_forged_close_is_ignored():
 def test_empty_code_is_an_error():
     with pytest.raises(ValueError):
         Bench(code="")
+
+
+def record(bench, capture_time=0):
+    bench.receiver.record(np.full(PACKET_FRAMES, 1000, np.int16), capture_time)
+    return bench.take()
+
+
+def test_microphone_is_sent_encrypted_to_the_running_sender():
+    bench = CodeBench(has_mic=True)
+    session, from_sender, from_receiver = bench.handshake(wants_mic=1)
+    assert record(bench) == []
+    bench.give(seal(from_sender, audio(session)), A, 0)
+    sent = [answer for number in range(2) for answer in record(bench, 7000 + number * PACKET_US)]
+    assert [(type(message), to) for message, to in sent] == [(Mic, A)] * 2
+    assert [(message.frame, message.capture_time) for message, _ in sent] == [(0, 7000), (240, 12000)]
+    clear = np.full(PACKET_FRAMES, 1000, "<i2").tobytes()
+    assert all(message.samples != clear for message, _ in sent)
+    assert all(unseal(from_receiver, message).samples == clear for message, _ in sent)
+
+
+def test_microphone_is_silent_when_nobody_asked():
+    bench = CodeBench(has_mic=True)
+    session, from_sender, _ = bench.handshake(wants_mic=0)
+    bench.give(seal(from_sender, audio(session)), A, 0)
+    assert not bench.receiver.is_recording
+    assert record(bench) == []
+
+
+def test_nobody_listens_without_the_code():
+    bench = CodeBench(has_mic=True)
+    session, *_ = bench.handshake(wants_mic=1)
+    bench.give(audio(session), A, 0)
+    assert record(bench) == []
+
+
+def test_microphone_stops_with_the_session_and_when_another_sender_takes_over():
+    bench = CodeBench(has_mic=True)
+    first, first_key, _ = bench.handshake(A, 1, wants_mic=1)
+    bench.give(seal(first_key, audio(first)), A, 0)
+    second, second_key, _ = bench.handshake(B, 2, wants_mic=0)
+    assert [to for _, to in record(bench)] == [A]
+    bench.give(seal(second_key, audio(second)), B, 0)
+    assert record(bench) == []
+    third, third_key, _ = bench.handshake(A, 3, wants_mic=1)
+    bench.give(seal(third_key, audio(third)), A, 0)
+    assert len(record(bench)) == 1
+    bench.give(seal(third_key, Close(third, CloseReason.STOPPED)), A, 0)
+    assert record(bench) == []
+
+
+def test_microphone_that_does_not_exist_is_refused():
+    for bench, wanted in ((CodeBench(), 1), (Bench(outputs=1), 1), (CodeBench(has_mic=True), 2)):
+        message = Open(nonce(1), wants_mic=wanted)
+        assert bench.give(message, A, 0) == [(Reject(nonce(1), RejectReason.FORMAT), A)]
+
+
+def test_open_receiver_cannot_have_a_microphone():
+    with pytest.raises(ValueError):
+        Bench(has_mic=True)
