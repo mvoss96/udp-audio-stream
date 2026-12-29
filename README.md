@@ -112,6 +112,10 @@ the C5 stays idle. In one home network, with the sender on a network cable, a de
 5 GHz. On 2.4 GHz it had 16 gaps in 48 s, and 60 ms had none in 30 s. With six receivers and 100 ms, two on 5 GHz had no
 gaps in 60 s and four on 2.4 GHz had 0, 0, 3 and 7.
 
+As a source of a media player it is tested in a [web radio](https://github.com/mvoss96/esphome-webradio) with an ESP32-S3
+on 2.4 GHz, at volume 0. The sender was a PC under load. A delay of 140 ms had 1 gap in 40 s and 120 ms had 15. In eight
+sessions with an adaptive delay the speaker never ran empty.
+
 ## Code
 
 | File in `src/uas` | Content |
